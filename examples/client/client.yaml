@@ -1,3 +1,4 @@
-# Use the HTTPS URL and access token assigned by your CLM administrator.
+# Use the HTTPS URL, user name and access token from your CLM administrator.
 server: https://clm.example.com
+user: ''
 token: ''

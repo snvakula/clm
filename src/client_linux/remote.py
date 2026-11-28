@@ -39,8 +39,9 @@ def endpoint(value: str) -> str:
 
 
 class Remote:
-    def __init__(self, server: str, token: str, *, timeout: int = 20) -> None:
+    def __init__(self, server: str, name: str, token: str, *, timeout: int = 20) -> None:
         self.server = endpoint(server)
+        self.name = name
         self.token = token
         self.timeout = timeout
         context = ssl.create_default_context()
@@ -54,7 +55,7 @@ class Remote:
     def get(self, path: str, maximum: int) -> bytes:
         request = urllib.request.Request(
             self.server + path,
-            headers={"Authorization": f"Bearer {self.token}"},
+            headers={"X-CLM-User": self.name, "Authorization": f"Bearer {self.token}"},
         )
         try:
             with self.opener.open(request, timeout=self.timeout) as response:
@@ -62,7 +63,7 @@ class Remote:
         except urllib.error.HTTPError as error:
             error.close()
             messages = {
-                401: "CLM server rejected the client credentials",
+                401: "CLM server rejected the user credentials",
                 403: "CLM server denied access",
                 404: "Certificate or generation is unavailable",
                 429: "CLM server rate limited the request",

@@ -22,7 +22,7 @@ from .logging import configure_logging
 
 from .database import audit, now
 from .repository import Repository
-from .service import token_hash
+from .service import USER, token_hash
 
 LEASE_SECONDS = 300
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -91,20 +91,17 @@ def create_app(root: Path) -> FastAPI:
         scheme, _, token = (
             authorisation[0].partition(" ") if len(authorisation) == 1 else ("", "", "")
         )
-        digest = (
-            token_hash(token)
-            if scheme.lower() == "bearer" and TOKEN.fullmatch(token)
-            else bytes(32)
-        )
-        client = connection.execute(
-            "SELECT * FROM clients WHERE token_hash=?",
-            (digest,),
+        names = request.headers.getlist("x-clm-user")
+        name = names[0] if len(names) == 1 and USER.fullmatch(names[0]) else ""
+        valid_token = scheme.lower() == "bearer" and TOKEN.fullmatch(token) is not None
+        digest = token_hash(token) if valid_token else bytes(32)
+        user = connection.execute(
+            "SELECT * FROM users WHERE name=?",
+            (name,),
         ).fetchone()
-        if (
-            not client
-            or not client["enabled"]
-            or not hmac.compare_digest(client["token_hash"], digest)
-        ):
+        expected = user["token_hash"] if user is not None else bytes(32)
+        token_matches = hmac.compare_digest(expected, digest)
+        if not name or not valid_token or not token_matches or not user or not user["enabled"]:
             attempts.fail(source)
             logger.warning("Authentication failed from %s", source)
             audit(connection, "authenticate", "unknown", result="failure", source=source)
@@ -115,16 +112,16 @@ def create_app(root: Path) -> FastAPI:
                 headers={"WWW-Authenticate": "Bearer"},
             )
         connection.execute(
-            "UPDATE clients SET last_authentication=? WHERE id=?",
-            (now(), client["id"]),
+            "UPDATE users SET last_authentication=? WHERE id=?",
+            (now(), user["id"]),
         )
-        return client, source
+        return user, source
 
-    def accessible(connection: sqlite3.Connection, client_id: int, api_id: str) -> sqlite3.Row:
+    def accessible(connection: sqlite3.Connection, user_id: int, api_id: str) -> sqlite3.Row:
         row = connection.execute(
             """SELECT c.* FROM certificates c JOIN grants g ON c.identifier=g.identifier
-               WHERE g.client_id=? AND c.api_id=? AND c.status='active' AND c.not_after>?""",
-            (client_id, api_id, now()),
+               WHERE g.user_id=? AND c.api_id=? AND c.status='active' AND c.not_after>?""",
+            (user_id, api_id, now()),
         ).fetchone()
         if row is None:
             connection.commit()
@@ -136,41 +133,41 @@ def create_app(root: Path) -> FastAPI:
         repo.db.one("SELECT 1")
         return {"status": "ok"}
 
-    @app.get("/v1/client")
-    def client_info(request: Request) -> dict:
+    @app.get("/v1/user")
+    def user_info(request: Request) -> dict:
         with repo.db.connect(write=True) as connection:
-            client, _ = authenticate(connection, request)
-            return {"name": client["name"]}
+            user, _ = authenticate(connection, request)
+            return {"name": user["name"]}
 
     @app.get("/v1/certificates")
     def certificates(request: Request) -> dict:
         with repo.db.connect(write=True) as connection:
-            client, _ = authenticate(connection, request)
+            user, _ = authenticate(connection, request)
             rows = connection.execute(
                 """SELECT c.identifier AS certificate_id, c.api_id AS id,
                           c.generation AS version, c.not_after
                    FROM certificates c JOIN grants g ON c.identifier=g.identifier
-                   WHERE g.client_id=? AND c.status='active' AND c.not_after>?
+                   WHERE g.user_id=? AND c.status='active' AND c.not_after>?
                    ORDER BY c.identifier""",
-                (client["id"], now()),
+                (user["id"], now()),
             )
             return {"certificates": [dict(row) for row in rows]}
 
     @app.get("/v1/certificates/{api_id}/manifest")
     def manifest(api_id: str, request: Request) -> Response:
         with publication_lock(repo.lock, write=False), repo.db.connect(write=True) as connection:
-            client, _ = authenticate(connection, request)
-            row = accessible(connection, client["id"], api_id)
+            user, _ = authenticate(connection, request)
+            row = accessible(connection, user["id"], api_id)
             data, _ = repo.manifest(row["identifier"], row["generation"])
             stamp = int(time.time())
             connection.execute("DELETE FROM bundle_leases WHERE expires<=?", (stamp,))
             connection.execute(
                 """INSERT OR REPLACE INTO bundle_leases VALUES (?, ?, ?, ?, ?)""",
                 (
-                    client["id"],
+                    user["id"],
                     row["identifier"],
                     row["generation"],
-                    client["token_hash"],
+                    user["token_hash"],
                     stamp + LEASE_SECONDS,
                 ),
             )
@@ -179,8 +176,8 @@ def create_app(root: Path) -> FastAPI:
     @app.get("/v1/certificates/{api_id}/versions/{version}/bundle")
     def bundle(api_id: str, version: str, request: Request) -> Response:
         with publication_lock(repo.lock, write=False), repo.db.connect(write=True) as connection:
-            client, source = authenticate(connection, request)
-            row = accessible(connection, client["id"], api_id)
+            user, source = authenticate(connection, request)
+            row = accessible(connection, user["id"], api_id)
             if not re.fullmatch(r"[1-9][0-9]{0,18}", version) or int(version) >= 2**63:
                 connection.commit()
                 raise HTTPException(404, "Certificate unavailable")
@@ -188,13 +185,13 @@ def create_app(root: Path) -> FastAPI:
             if (
                 number != row["generation"]
                 and not connection.execute(
-                    """SELECT 1 FROM bundle_leases WHERE client_id=? AND identifier=? AND version=?
+                    """SELECT 1 FROM bundle_leases WHERE user_id=? AND identifier=? AND version=?
                    AND token_hash=? AND expires>?""",
                     (
-                        client["id"],
+                        user["id"],
                         row["identifier"],
                         number,
-                        client["token_hash"],
+                        user["token_hash"],
                         int(time.time()),
                     ),
                 ).fetchone()
@@ -210,19 +207,19 @@ def create_app(root: Path) -> FastAPI:
                 raise ValueError("Corrupt certificate generation")
             payload = make_bundle(material, data)
             connection.execute(
-                "UPDATE clients SET last_download=? WHERE id=?",
-                (now(), client["id"]),
+                "UPDATE users SET last_download=? WHERE id=?",
+                (now(), user["id"]),
             )
             audit(
                 connection,
                 "download",
-                client["name"],
+                user["name"],
                 identifier=row["identifier"],
                 generation=number,
                 source=source,
             )
             logger.info(
-                "Distributed %s generation %s to %s", row["identifier"], number, client["name"]
+                "Distributed %s generation %s to %s", row["identifier"], number, user["name"]
             )
             return Response(content=payload, media_type="application/zip")
 

@@ -25,7 +25,7 @@ from .migration import Migration
 from .repository import Repository
 from .route53 import Route53
 
-CLIENT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,127}")
+USER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,127}")
 
 
 def token_hash(token: str) -> bytes:
@@ -390,12 +390,12 @@ class Administration:
                 raise ValueError("Unknown certificate")
             with self.db.connect(write=True) as connection:
                 assigned = connection.execute(
-                    """SELECT 1 FROM grants JOIN clients ON clients.id=grants.client_id
-                       WHERE grants.identifier=? AND clients.enabled=1""",
+                    """SELECT 1 FROM grants JOIN users ON users.id=grants.user_id
+                       WHERE grants.identifier=? AND users.enabled=1""",
                     (identifier,),
                 ).fetchone()
                 if assigned and not force:
-                    raise ValueError("Certificate has active client assignments; use --force")
+                    raise ValueError("Certificate has active user assignments; use --force")
                 connection.execute("DELETE FROM grants WHERE identifier=?", (identifier,))
                 connection.execute("DELETE FROM bundle_leases WHERE identifier=?", (identifier,))
                 connection.execute(
@@ -406,78 +406,74 @@ class Administration:
             self.repo.reconcile()
 
     @staticmethod
-    def _client(connection: Any, name: str) -> Any:
-        if not CLIENT.fullmatch(name):
-            raise ValueError("Invalid client name")
-        client = connection.execute("SELECT * FROM clients WHERE name=?", (name,)).fetchone()
-        if client is None:
-            raise ValueError("Unknown client")
-        return client
+    def _user(connection: Any, name: str) -> Any:
+        if not USER.fullmatch(name):
+            raise ValueError("Invalid user name")
+        user = connection.execute("SELECT * FROM users WHERE name=?", (name,)).fetchone()
+        if user is None:
+            raise ValueError("Unknown user")
+        return user
 
-    def client_change(self, name: str, operation: str, identifier: str | None = None) -> str | None:
-        if not CLIENT.fullmatch(name):
-            raise ValueError("Invalid client name")
+    def user_change(self, name: str, operation: str, identifier: str | None = None) -> str | None:
+        if not USER.fullmatch(name):
+            raise ValueError("Invalid user name")
         if operation == "grant":
             with self.operation_lock():
                 with self.db.connect() as connection:
-                    client_id = self._client(connection, name)["id"]
+                    user_id = self._user(connection, name)["id"]
                 self._recorded_obtain(identifier, "issue")
-                progress(logging.getLogger("clm"), "Saving access for client %s", name)
+                progress(logging.getLogger("clm"), "Saving access for user %s", name)
                 with self.db.connect(write=True) as connection:
-                    client = self._client(connection, name)
-                    if client["id"] != client_id:
-                        raise ValueError("Client was replaced while preparing the certificate")
+                    user = self._user(connection, name)
+                    if user["id"] != user_id:
+                        raise ValueError("User was replaced while preparing the certificate")
                     connection.execute(
                         "INSERT OR IGNORE INTO grants VALUES (?, ?, ?)",
-                        (client["id"], identifier, now()),
+                        (user["id"], identifier, now()),
                     )
                     audit(connection, operation, f"administrator for {name}", identifier=identifier)
             return None
         token = None
         with self.db.connect(write=True) as connection:
             if operation == "add":
-                if connection.execute("SELECT 1 FROM clients WHERE name=?", (name,)).fetchone():
-                    raise ValueError("Client already exists")
+                if connection.execute("SELECT 1 FROM users WHERE name=?", (name,)).fetchone():
+                    raise ValueError("User already exists")
                 token = secrets.token_urlsafe(32)
                 connection.execute(
-                    "INSERT INTO clients (name, token_hash, created) VALUES (?, ?, ?)",
+                    "INSERT INTO users (name, token_hash, created) VALUES (?, ?, ?)",
                     (name, token_hash(token), now()),
                 )
             else:
-                client_id = self._client(connection, name)["id"]
+                user_id = self._user(connection, name)["id"]
                 if operation == "rotate-token":
                     token = secrets.token_urlsafe(32)
                     connection.execute(
-                        "UPDATE clients SET token_hash=? WHERE id=?",
-                        (token_hash(token), client_id),
+                        "UPDATE users SET token_hash=? WHERE id=?",
+                        (token_hash(token), user_id),
                     )
-                    connection.execute("DELETE FROM bundle_leases WHERE client_id=?", (client_id,))
+                    connection.execute("DELETE FROM bundle_leases WHERE user_id=?", (user_id,))
                 elif operation in ("enable", "disable"):
                     connection.execute(
-                        "UPDATE clients SET enabled=? WHERE id=?",
-                        (operation == "enable", client_id),
+                        "UPDATE users SET enabled=? WHERE id=?",
+                        (operation == "enable", user_id),
                     )
                     if operation == "disable":
-                        connection.execute(
-                            "DELETE FROM bundle_leases WHERE client_id=?", (client_id,)
-                        )
+                        connection.execute("DELETE FROM bundle_leases WHERE user_id=?", (user_id,))
                 elif operation == "deny":
                     connection.execute(
-                        "DELETE FROM grants WHERE client_id=? AND identifier=?",
-                        (client_id, identifier),
+                        "DELETE FROM grants WHERE user_id=? AND identifier=?",
+                        (user_id, identifier),
                     )
                     connection.execute(
-                        "DELETE FROM bundle_leases WHERE client_id=? AND identifier=?",
-                        (client_id, identifier),
+                        "DELETE FROM bundle_leases WHERE user_id=? AND identifier=?",
+                        (user_id, identifier),
                     )
                 elif operation == "delete":
-                    connection.execute("DELETE FROM clients WHERE id=?", (client_id,))
+                    connection.execute("DELETE FROM users WHERE id=?", (user_id,))
                 else:
-                    raise ValueError("Invalid client operation")
+                    raise ValueError("Invalid user operation")
             audit(connection, operation, f"administrator for {name}", identifier=identifier)
         if token:
-            message = (
-                "Created client %s" if operation == "add" else "Rotated the access token for %s"
-            )
+            message = "Created user %s" if operation == "add" else "Rotated the access token for %s"
             progress(logging.getLogger("clm"), message, name)
         return token

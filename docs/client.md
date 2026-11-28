@@ -13,21 +13,22 @@ The installer links `/usr/local/bin/clm-client` to `/opt/clm-client/bin/clm-clie
 
 The certificate storage directory `/opt/clm-client/certificates/` and its subdirectories are root-owned with mode `0700`. Certificates, private keys and manifests use mode `0600`. Configure consuming services to read the files with the required local privileges.
 
-Set the HTTPS address of your CLM server and the token assigned to this client. Keep the file owned by root and at mode `0600`.
+Set the HTTPS address of your CLM server, the user name registered with `clm user add`, and the token issued for that user. Use the exact spelling and case of the user name. Keep the file owned by root and at mode `0600`.
 
 ```yaml
 server: https://clm.example.com
-token: 'replace-with-your-client-token'
+user: 'git'
+token: 'replace-with-your-user-token'
 ```
 
-After rotating a client's token, update `client.yaml` with the replacement. The client uses the host CA store to verify both the server's HTTPS connection and the downloaded certificates.
+After rotating a user's token, update `client.yaml` with the replacement. The client uses the host CA store to verify both the server's HTTPS connection and the downloaded certificates.
 
 ```sh
 sudo /opt/clm-client/bin/clm-client update
 sudo /opt/clm-client/bin/clm-client status
 ```
 
-`update` fetches all the certificates currently assigned to the token. It validates the entire batch before changing the local generation links and skips downloads for unchanged generations. Existing files remain available if the server is unreachable or withdraws a grant. `status` shows installed certificates, expiry dates, full certificate and private key paths, and the last update result. Use `status --json` for monitoring.
+`update` fetches all the certificates currently assigned to the authenticated user. It validates the entire batch before changing the local generation links and skips downloads for unchanged generations. Existing files remain available if the server is unreachable or withdraws a grant. `status` shows the configured user name, installed certificates, expiry dates, full certificate and private key paths, and the last update result. Use `status --json` for monitoring.
 
 On hosts running systemd, the installer stores the timer and service files in `/opt/clm-client/systemd/`, links them from `/etc/systemd/system/`, and enables and starts the timer. The persistent timer checks daily between 04:00 and 07:00 UTC. Use `systemctl edit clm-client-update.timer` to adjust the schedule.
 

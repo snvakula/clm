@@ -74,20 +74,67 @@ def server(tmp_path, pki, monkeypatch):
     return admin, engine, TestClient(create_app(root))
 
 
-def headers(token):
-    return {"Authorization": f"Bearer {token}"}
+def headers(name, token):
+    return {"X-CLM-User": name, "Authorization": f"Bearer {token}"}
 
 
 def url(identifier, suffix):
     return f"/v1/certificates/{storage_id(identifier)}/{suffix}"
 
 
+def test_protected_endpoints_require_a_matching_name_and_token(server):
+    admin, _, http = server
+    token = admin.user_change("git", "add")
+    admin.user_change("other", "add")
+    admin.user_change("git", "grant", DOMAIN)
+    endpoints = [
+        "/v1/user",
+        "/v1/certificates",
+        url(DOMAIN, "manifest"),
+        url(DOMAIN, "versions/1/bundle"),
+    ]
+    for endpoint in endpoints:
+        assert http.get(endpoint, headers=headers("git", token)).status_code == 200
+        assert http.get(endpoint, headers=headers("other", token)).status_code == 401
+    assert http.get("/v1/health").status_code == 200
+    assert http.get("/v1/user", headers={"Authorization": f"Bearer {token}"}).status_code == 401
+    duplicate_name = [*headers("git", token).items(), ("X-CLM-User", "git")]
+    assert http.get("/v1/user", headers=duplicate_name).status_code == 401
+    assert http.get("/v1/user", headers=headers("git", "A" * 43)).status_code == 401
+    assert http.get("/v1/user", headers=headers("Git", token)).status_code == 401
+    assert http.get("/v1/client", headers=headers("git", token)).status_code == 404
+
+
+def test_user_schema_upgrade_preserves_token_grants_and_leases(server):
+    admin, _, http = server
+    token = admin.user_change("git", "add")
+    admin.user_change("git", "grant", DOMAIN)
+    request = headers("git", token)
+    assert http.get(url(DOMAIN, "manifest"), headers=request).status_code == 200
+    with admin.db.connect(write=True) as connection:
+        connection.execute("ALTER TABLE users RENAME TO clients")
+        connection.execute("ALTER TABLE grants RENAME COLUMN user_id TO client_id")
+        connection.execute("ALTER TABLE bundle_leases RENAME COLUMN user_id TO client_id")
+        connection.execute("PRAGMA user_version=1")
+
+    admin.db.initialise()
+    admin.db.initialise()
+
+    assert admin.db.one("PRAGMA user_version") == {"user_version": 2}
+    assert admin.db.all("PRAGMA foreign_key_check") == []
+    assert admin.db.one("SELECT version FROM bundle_leases") == {"version": 1}
+    assert http.get("/v1/user", headers=request).json() == {"name": "git"}
+    assert http.get(url(DOMAIN, "versions/1/bundle"), headers=request).status_code == 200
+
+
 @pytest.mark.parametrize("code", [401, 502, 503])
 def test_client_reports_http_status_and_operation_without_secrets(code, monkeypatch):
-    remote = Remote("https://example.com", "private-token")
+    remote = Remote("https://example.com", "git", "private-token")
     body = io.BytesIO(b"private-response")
 
     def reject(request, *, timeout):
+        assert request.get_header("X-clm-user") == "git"
+        assert request.get_header("Authorization") == "Bearer private-token"
         raise HTTPError(request.full_url, code, "private-reason", {}, body)
 
     monkeypatch.setattr(remote.opener, "open", reject)
@@ -99,14 +146,14 @@ def test_client_reports_http_status_and_operation_without_secrets(code, monkeypa
 
 def test_distribution_logs_local_failure_without_exposing_details(server, monkeypatch, caplog):
     admin, _, http = server
-    token = admin.client_change("git", "add")
-    admin.client_change("git", "grant", DOMAIN)
+    token = admin.user_change("git", "add")
+    admin.user_change("git", "grant", DOMAIN)
 
     def unreadable(*args):
         raise PermissionError(errno.EACCES, "private-failure", "/private/manifest.json")
 
     monkeypatch.setattr(Repository, "manifest", unreadable)
-    response = http.get(url(DOMAIN, "manifest"), headers=headers(token))
+    response = http.get(url(DOMAIN, "manifest"), headers=headers("git", token))
     assert response.status_code == 503
     assert not response.content
     assert response.headers["cache-control"] == "no-store"
@@ -117,26 +164,28 @@ def test_distribution_logs_local_failure_without_exposing_details(server, monkey
 
 def test_issuance_reuse_rotation_authorisation_and_leases(server):
     admin, engine, http = server
-    git, jira, kb = [admin.client_change(name, "add") for name in ("git", "jira", "kb")]
+    git, jira, kb = [admin.user_change(name, "add") for name in ("git", "jira", "kb")]
     assert len({git, jira, kb}) == 3
-    admin.client_change("git", "grant", DOMAIN)
-    admin.client_change("jira", "grant", WILDCARD)
-    admin.client_change("kb", "grant", WILDCARD)
+    admin.user_change("git", "grant", DOMAIN)
+    admin.user_change("jira", "grant", WILDCARD)
+    admin.user_change("kb", "grant", WILDCARD)
     assert len(engine.calls) == 2
     assert all(call[3] for call in engine.calls)
-    assert http.get(url(WILDCARD, "versions/1/bundle"), headers=headers(git)).status_code == 404
-    assert http.get("/v1/client", headers=headers(git)).json() == {"name": "git"}
-    assert http.get("/v1/client?token=" + git).status_code == 401
     assert (
-        http.get("/v1/certificates", headers=headers(jira)).json()["certificates"][0][
+        http.get(url(WILDCARD, "versions/1/bundle"), headers=headers("git", git)).status_code == 404
+    )
+    assert http.get("/v1/user", headers=headers("git", git)).json() == {"name": "git"}
+    assert http.get("/v1/user?token=" + git).status_code == 401
+    assert (
+        http.get("/v1/certificates", headers=headers("jira", jira)).json()["certificates"][0][
             "certificate_id"
         ]
         == WILDCARD
     )
-    first = http.get(url(WILDCARD, "manifest"), headers=headers(jira))
+    first = http.get(url(WILDCARD, "manifest"), headers=headers("jira", jira))
     assert first.headers["cache-control"] == "no-store"
-    assert http.get(url(WILDCARD, "versions/1/bundle"), headers=headers(jira)).content == (
-        http.get(url(WILDCARD, "versions/1/bundle"), headers=headers(kb)).content
+    assert http.get(url(WILDCARD, "versions/1/bundle"), headers=headers("jira", jira)).content == (
+        http.get(url(WILDCARD, "versions/1/bundle"), headers=headers("kb", kb)).content
     )
     old = admin.repo.manifest(WILDCARD, 1)[1]
     engine.skip = True
@@ -148,19 +197,27 @@ def test_issuance_reuse_rotation_authorisation_and_leases(server):
     assert (
         old["files"]["privkey.pem"] != admin.repo.manifest(WILDCARD, 2)[1]["files"]["privkey.pem"]
     )
-    assert http.get(url(WILDCARD, "versions/1/bundle"), headers=headers(jira)).status_code == 200
-    assert http.get(url(WILDCARD, "versions/1/bundle"), headers=headers(kb)).status_code == 404
-    admin.client_change("jira", "deny", WILDCARD)
-    assert http.get(url(WILDCARD, "versions/1/bundle"), headers=headers(jira)).status_code == 404
-    admin.client_change("kb", "disable")
-    assert http.get("/v1/client", headers=headers(kb)).status_code == 401
-    admin.client_change("kb", "enable")
-    new_token = admin.client_change("kb", "rotate-token")
-    assert http.get("/v1/client", headers=headers(kb)).status_code == 401
-    assert http.get("/v1/client", headers=headers(new_token)).status_code == 200
+    assert (
+        http.get(url(WILDCARD, "versions/1/bundle"), headers=headers("jira", jira)).status_code
+        == 200
+    )
+    assert (
+        http.get(url(WILDCARD, "versions/1/bundle"), headers=headers("kb", kb)).status_code == 404
+    )
+    admin.user_change("jira", "deny", WILDCARD)
+    assert (
+        http.get(url(WILDCARD, "versions/1/bundle"), headers=headers("jira", jira)).status_code
+        == 404
+    )
+    admin.user_change("kb", "disable")
+    assert http.get("/v1/user", headers=headers("kb", kb)).status_code == 401
+    admin.user_change("kb", "enable")
+    new_token = admin.user_change("kb", "rotate-token")
+    assert http.get("/v1/user", headers=headers("kb", kb)).status_code == 401
+    assert http.get("/v1/user", headers=headers("kb", new_token)).status_code == 200
     assert (
         http.get(
-            "/v1/certificates/%2e%2e%2fconfig/manifest", headers=headers(new_token)
+            "/v1/certificates/%2e%2e%2fconfig/manifest", headers=headers("kb", new_token)
         ).status_code
         == 404
     )
@@ -180,8 +237,8 @@ def test_issuance_reuse_rotation_authorisation_and_leases(server):
 
 def test_migration_preserves_live_generation_and_recovers_interrupted_commit(server, monkeypatch):
     admin, engine, http = server
-    token = admin.client_change("git", "add")
-    admin.client_change("git", "grant", DOMAIN)
+    token = admin.user_change("git", "add")
+    admin.user_change("git", "grant", DOMAIN)
     engine.targets[DOMAIN] = Target("second", "acme.example.org", "Z2")
     engine.fail = True
     with pytest.raises(ValueError, match="Mock ACME"):
@@ -199,19 +256,23 @@ def test_migration_preserves_live_generation_and_recovers_interrupted_commit(ser
         admin.obtain(DOMAIN, "renew")
     assert admin.repo.certificate(DOMAIN)["account"] == "first"
     assert admin.repo.files.current(DOMAIN) == 2
-    assert http.get(url(DOMAIN, "versions/1/bundle"), headers=headers(token)).status_code == 200
+    assert (
+        http.get(url(DOMAIN, "versions/1/bundle"), headers=headers("git", token)).status_code == 200
+    )
     monkeypatch.setattr(admin.repo, "_complete", original)
     with publication_lock(admin.repo.lock, write=True):
         admin.repo.reconcile()
     assert admin.repo.certificate(DOMAIN)["account"] == "second"
     assert admin.repo.certificate(DOMAIN)["zone"] == "Z2"
-    assert http.get(url(DOMAIN, "versions/2/bundle"), headers=headers(token)).status_code == 200
+    assert (
+        http.get(url(DOMAIN, "versions/2/bundle"), headers=headers("git", token)).status_code == 200
+    )
 
 
 def test_download_and_global_issuance_locks(server, monkeypatch):
     admin, engine, http = server
-    token = admin.client_change("git", "add")
-    admin.client_change("git", "grant", DOMAIN)
+    token = admin.user_change("git", "add")
+    admin.user_change("git", "grant", DOMAIN)
     started, release = threading.Event(), threading.Event()
     completed = []
     original = engine.obtain
@@ -229,7 +290,9 @@ def test_download_and_global_issuance_locks(server, monkeypatch):
     second.start()
     second.join(timeout=0.05)
     assert second.is_alive()
-    assert http.get(url(DOMAIN, "versions/1/bundle"), headers=headers(token)).status_code == 200
+    assert (
+        http.get(url(DOMAIN, "versions/1/bundle"), headers=headers("git", token)).status_code == 200
+    )
     release.set()
     first.join(5)
     second.join(5)
@@ -241,7 +304,7 @@ class TestRemote:
 
     def __init__(self, http, token):
         self.http = http
-        self.headers = headers(token)
+        self.headers = headers("git", token)
         self.downloads = 0
         self.fail = False
         self.modify = lambda payload: payload
@@ -272,20 +335,21 @@ class TestRemote:
 @pytest.fixture
 def installed(tmp_path, pki, server, monkeypatch):
     admin, _, http = server
-    token = admin.client_change("git", "add")
-    admin.client_change("git", "grant", DOMAIN)
+    token = admin.user_change("git", "add")
+    admin.user_change("git", "grant", DOMAIN)
     root = tmp_path / "client"
     for name in ("config/hooks.d", "run", "data", "certificates"):
         (root / name).mkdir(parents=True)
     config = root / "config/client.yaml"
-    config.write_text(f"server: https://clm.example.com\ntoken: '{token}'\n")
+    config.write_text(f"server: https://clm.example.com\nuser: git\ntoken: '{token}'\n")
     config.chmod(0o600)
     client = Client(root, logging.getLogger("test-client"), trust=pki[0])
     remote = TestRemote(http, token)
     from client_linux import application
 
-    def connect(server, supplied, *, timeout):
-        assert server == "https://clm.example.com" and supplied == token and timeout == 20
+    def connect(server, name, supplied, *, timeout):
+        assert server == "https://clm.example.com" and name == "git"
+        assert supplied == token and timeout == 20
         return remote
 
     monkeypatch.setattr(application, "Remote", connect)
@@ -328,7 +392,7 @@ def test_install_idempotency_update_and_unavailable_server(server, installed):
 def test_one_update_fetches_all_grants_and_only_runs_hooks_on_changes(server, installed):
     admin, _, _ = server
     client, remote, state = installed
-    admin.client_change("git", "grant", WILDCARD)
+    admin.user_change("git", "grant", WILDCARD)
     admin.obtain(DOMAIN, "renew")
     for name in ("90-second", "10-first"):
         hook = client.hooks / name
@@ -350,7 +414,7 @@ def test_one_update_fetches_all_grants_and_only_runs_hooks_on_changes(server, in
     assert client.update(state) == (2, 0)
     assert remote.downloads == 3
     assert (client.root / "events").read_text() == contents
-    admin.client_change("git", "deny", WILDCARD)
+    admin.user_change("git", "deny", WILDCARD)
     assert client.update(state) == (1, 0)
     assert client.files.current(WILDCARD) == 1
 
@@ -376,7 +440,7 @@ def test_hook_failure_restores_previous_certificate(server, installed):
 def test_failed_download_prevents_partial_batch_activation(server, installed):
     admin, _, _ = server
     client, remote, state = installed
-    admin.client_change("git", "grant", WILDCARD)
+    admin.user_change("git", "grant", WILDCARD)
     admin.obtain(DOMAIN, "renew")
     count = 0
 
@@ -517,11 +581,11 @@ def test_server_cli_status_and_client_listing_keep_json_optional(server, caplog)
     import sys
 
     admin, _, _ = server
-    admin.client_change("git", "add")
+    admin.user_change("git", "add")
     with caplog.at_level(logging.INFO, logger="clm"):
-        admin.client_change("git", "grant", WILDCARD)
+        admin.user_change("git", "grant", WILDCARD)
     assert "Looking up the public DNS challenge" in caplog.text
-    assert "Saving access for client git" in caplog.text
+    assert "Saving access for user git" in caplog.text
     admin.repo.ensure(DOMAIN, "ec-256")
     admin.event("issue", identifier=DOMAIN, detail="Missing public CNAME")
     command = [
@@ -547,7 +611,7 @@ def test_server_cli_status_and_client_listing_keep_json_optional(server, caplog)
     report = json.loads(structured.stdout)
     assert report["certificates"][0]["identifier"] == WILDCARD
     assert report["repository_inconsistencies"] == []
-    client = run("client", "show", "git")
+    client = run("user", "show", "git")
     assert "- *.example.com" in client.stdout
     assert "['" not in client.stdout
     records = (admin.root / "logs/clm.log").read_text().splitlines()
@@ -567,11 +631,15 @@ def test_client_cli_status_supports_readable_and_json_output(installed, capsys):
     assert "Generation" in stdout
     assert " UTC" in stdout
     assert "Certificate path" in stdout
+    assert stdout.splitlines()[0].split() == ["User", "git"]
     assert "{" not in stdout
     assert not stderr
     dispatch(parser.parse_args(["status", "--json"]), client)
     stdout, stderr = capsys.readouterr()
-    assert json.loads(stdout)["certificates"][0]["identifier"] == DOMAIN
+    report = json.loads(stdout)
+    assert report["user"] == "git"
+    assert report["certificates"][0]["identifier"] == DOMAIN
+    assert "token" not in report
     assert not stderr
 
 
@@ -580,6 +648,14 @@ def test_client_rejects_a_config_readable_by_other_users(installed):
     client.config_file.chmod(0o644)
     with pytest.raises(ValueError, match="readable only by their owner"):
         client.update(state)
+
+
+def test_update_requires_the_configured_name_before_contacting_server(installed):
+    client, remote, state = installed
+    client.config_file.write_text(client.config_file.read_text().replace("user: git\n", ""))
+    with pytest.raises(ValueError, match="Set a valid user name"):
+        client.update(state)
+    assert remote.downloads == 1
 
 
 def test_renewal_not_due_finishes_without_exporting(server, monkeypatch, caplog):

@@ -23,7 +23,9 @@ def arguments() -> argparse.ArgumentParser:
     )
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("update", help="Fetch all certificates assigned by the CLM server")
-    commands.add_parser("status", help="Show local certificates and the last update").add_argument(
+    commands.add_parser(
+        "status", help="Show the user name, certificates and last update"
+    ).add_argument(
         "--json",
         action="store_true",
     )
@@ -55,6 +57,7 @@ def dispatch(args: argparse.Namespace, client: Client) -> None:
                 inconsistent.append(identifier)
         display(
             {
+                "user": client.configured_name(),
                 "certificates": certificates,
                 "pending": bool(state["pending"]),
                 "last_update": state["last_update"],
