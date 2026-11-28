@@ -17,7 +17,7 @@ from .certificate import (
     utc,
     validate,
 )
-from .config import load_config
+from .config import load_config, user_name
 from .filesystem import read_regular, write_atomic
 from .generations import Generations
 from .hooks import hook_paths, run_hook
@@ -48,19 +48,28 @@ class Client:
     def save(self, state: dict) -> None:
         write_atomic(self.state_file, json_bytes(state))
 
+    def configured_name(self) -> str | None:
+        try:
+            return user_name(load_config(self.config_file))
+        except (OSError, ValueError):
+            return None
+
     def remote(self) -> Remote:
         settings = load_config(self.config_file)
         server, token = settings.get("server"), settings.get("token")
+        name = user_name(settings)
         timeout = settings.get("request_timeout", 20)
-        if set(settings) - {"server", "token", "request_timeout"}:
+        if set(settings) - {"server", "user", "token", "request_timeout"}:
             raise ValueError("Unexpected setting in client.yaml")
         if not isinstance(server, str) or not server:
             raise ValueError("Set the CLM server URL in client.yaml")
+        if name is None:
+            raise ValueError("Set a valid user name in the user field of client.yaml")
         if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
-            raise ValueError("Set a valid client token in client.yaml")
+            raise ValueError("Set a valid user token in client.yaml")
         if type(timeout) is not int or not 1 <= timeout <= 120:
             raise ValueError("Invalid client request timeout")
-        return Remote(server, token, timeout=timeout)
+        return Remote(server, name, token, timeout=timeout)
 
     def _rollback(self, state: dict) -> None:
         pending = state["pending"]

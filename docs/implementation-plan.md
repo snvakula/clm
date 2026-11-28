@@ -16,7 +16,7 @@ CLM 1.1.0 implements the [technical specification](specification.md).
 ## Verification
 
 - The automated suite covers authenticated downloads, certificate validation, secret and filesystem permissions, publication and recovery, client hooks, the pinned acme.sh patch and Nginx configuration.
-- All 72 tests passed on Debian 13, including HTTP failure diagnostics without exposing tokens or internal error details. On Alpine 3.23, a clean client installation and a repeat installation passed using the hash-locked musl wheels. The installed client validated and published a test certificate downloaded over local HTTPS.
+- All 79 tests passed on Debian 13, including matching user names and tokens, SQLite schema migration, and HTTP failure diagnostics without exposing secrets. On Alpine 3.23, a clean client installation and a repeat installation passed using the hash-locked musl wheels. The installed client validated and published a test certificate downloaded over local HTTPS.
 - Ruff, ShellCheck and dependency audits run in CI. Production credentials are excluded from automated testing.
 - Deployment checks include repeat installation with a live systemd, local scheduling for clients without systemd, server account isolation under deployment credentials and restoration from a backup.
 
@@ -44,9 +44,9 @@ CLM 1.1.0 implements the [technical specification](specification.md).
 | 9. Database | SQLite schema version, WAL, busy timeouts, foreign keys, audit trail and publication reconciliation. |
 | 10. Administrative CLI | Certificate, client, import, status, check and version commands; JSON inspection and explicit destructive controls. |
 | 11. Distribution API | Versioned GET endpoints, scoped authentication, manifests and bundles, sensitive response cache controls. |
-| 12. Authentication and security | Hashed random tokens, API identity, rate limits, restricted socket, ACL template, PEM permissions and encrypted-storage guidance. Root deployment checks pending. |
+| 12. Authentication and security | User name and hashed bearer token, API identity, rate limits, restricted socket, ACL template, PEM permissions and encrypted-storage guidance. Root deployment checks pending. |
 | 13. Client directories | A consistent `/opt/clm-client` layout across Linux, with protected credentials and certificate files. |
-| 14. Client CLI | Manual endpoint and token configuration, update of all assignments, status and version. |
+| 14. Client CLI | Manual endpoint, user name and token configuration, update of all assignments, status and version. |
 | 15. Client storage | Versioned generations with stable paths and current and previous retention. |
 | 16. Client updates | Bounded manifest and archive verification, serialised switching, service checks, rollback and interrupted update recovery. |
 | 17. Update hooks | Local executable scripts, per-hook timeouts, rollback events and a bundled example for running web servers. |

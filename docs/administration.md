@@ -57,10 +57,10 @@ Run the administrative executable at `/opt/clm/bin/clm` as root. Quote wildcard 
 | `clm cert revoke DNS_NAME` | Revokes the matching current ACME-managed certificate and stops distribution. Preserves repository files. |
 | `clm cert delete DNS_NAME [--force]` | Deletes stored generations and assignments. Active assignments require `--force`. This command does not request CA revocation. |
 | `clm cert import DNS_NAME DIRECTORY` | Validates the four standard PEM files and publishes a generation. |
-| `clm client add CLIENT`, `clm client rotate-token CLIENT` | Prints a new random bearer token once to stdout. Rotation invalidates the prior token. |
-| `clm client grant CLIENT DNS_NAME`, `clm client deny CLIENT DNS_NAME` | Grants after obtaining valid material or removes a grant immediately. |
-| `clm client disable CLIENT`, `clm client enable CLIENT`, `clm client delete CLIENT` | Changes access immediately. Deleting a client removes all its grants. |
-| `clm client list [--json]`, `clm client show CLIENT [--json]` | Shows client names, access and activity without token hashes. |
+| `clm user add USER`, `clm user rotate-token USER` | Prints a new random bearer token once to stdout. Rotation invalidates the prior token. |
+| `clm user grant USER DNS_NAME`, `clm user deny USER DNS_NAME` | Grants after obtaining valid material or removes a grant immediately. |
+| `clm user disable USER`, `clm user enable USER`, `clm user delete USER` | Changes access immediately. Deleting a user removes all its grants. |
+| `clm user list [--json]`, `clm user show USER [--json]` | Shows user names, access and activity without token hashes. |
 | `clm status [--json]` | Reports certificate expiry, renewal attempts and repository inconsistencies. |
 | `clm check`, `clm version` | Runs local checks or prints the application version. |
 
@@ -72,21 +72,21 @@ Prepare a root-only directory on encrypted storage containing `cert.pem`, `chain
 
 ```sh
 sudo /opt/clm/bin/clm cert import git.example.com /path/to/protected/migration
-sudo /opt/clm/bin/clm client grant git git.example.com
+sudo /opt/clm/bin/clm user grant git git.example.com
 ```
 
 The imported generation is available through existing grants. To enrol it for automatic renewal, configure DNS and credentials, then explicitly run `sudo /opt/clm/bin/clm cert renew git.example.com` and check the account and generation using `clm cert show`. A newly issued, validated ACME generation establishes the account's renewal state. Remove the protected migration copies once the transition is verified.
 
 ## Distribution API
 
-Send `Authorization: Bearer TOKEN` on each protected request over HTTPS. The API never uses query parameters for credentials. All API responses carry `Cache-Control: no-store`.
+Send both `X-CLM-User: USER` and `Authorization: Bearer TOKEN` on each protected request over HTTPS. The user name and token must belong to the same enabled account. The API never uses query parameters for credentials. All API responses carry `Cache-Control: no-store`.
 
 | Request | Response |
 |---|---|
 | `GET /v1/health` | Minimal JSON health response. |
-| `GET /v1/client` | Authenticated client name. |
+| `GET /v1/user` | Authenticated user name. |
 | `GET /v1/certificates` | JSON with only assigned, valid certificates. Each entry contains `certificate_id`, URL-safe `id`, `version` and `not_after`. |
 | `GET /v1/certificates/{id}/manifest` | Current manifest containing exact DNS identity, version, certificate metadata and SHA-256 checksums. |
 | `GET /v1/certificates/{id}/versions/{version}/bundle` | An uncompressed ZIP containing only `cert.pem`, `chain.pem`, `fullchain.pem`, `privkey.pem` and `manifest.json`. |
 
-Fetch the manifest first and use its generation to download the immutable bundle. Each manifest grants the requesting token a five-minute lease for that generation, so an authorised download can finish across a publication. Grant removal, disablement or token rotation invalidates access immediately. A missing or unassigned resource returns `404`. Invalid credentials return `401`, excessive attempts return `429` and an unavailable repository returns `503`.
+Fetch the manifest first and use its generation to download the immutable bundle. Each manifest grants the authenticated user a five-minute lease for that generation, so an authorised download can finish across a publication. Grant removal, disablement or token rotation invalidates access immediately. A missing or unassigned resource returns `404`. Invalid credentials return `401`, excessive attempts return `429` and an unavailable repository returns `503`.

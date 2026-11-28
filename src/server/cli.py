@@ -20,13 +20,13 @@ from .service import Administration
 
 
 def parser() -> argparse.ArgumentParser:
-    cli = argparse.ArgumentParser(prog="clm", description="Manage certificates and client access")
+    cli = argparse.ArgumentParser(prog="clm", description="Manage certificates and user access")
     cli.add_argument("--root", type=Path, default=Path("/opt/clm"), help=argparse.SUPPRESS)
     groups = cli.add_subparsers(dest="group", required=True)
     for group, actions in (
         ("cert", ("issue", "list", "show", "renew", "rotate-key", "revoke", "delete", "import")),
         (
-            "client",
+            "user",
             ("add", "list", "show", "grant", "deny", "rotate-token", "disable", "enable", "delete"),
         ),
     ):
@@ -37,7 +37,7 @@ def parser() -> argparse.ArgumentParser:
                 command.add_argument(
                     "subject",
                     nargs="?" if action == "renew" else None,
-                    metavar="DNS_NAME" if group == "cert" else "CLIENT",
+                    metavar="DNS_NAME" if group == "cert" else "USER",
                 )
             if action in ("list", "show"):
                 command.add_argument("--json", action="store_true")
@@ -147,19 +147,19 @@ def dispatch(admin: Administration, args: argparse.Namespace, cli: argparse.Argu
                 force=getattr(args, "force", False),
             )
             display(f"{identifier} generation {number}")
-    elif args.group == "client":
+    elif args.group == "user":
         if action in ("list", "show"):
             columns = "id, name, enabled, created, last_authentication, last_download"
             if action == "list":
-                display(admin.db.all(f"SELECT {columns} FROM clients ORDER BY name"), args.json)
+                display(admin.db.all(f"SELECT {columns} FROM users ORDER BY name"), args.json)
             else:
-                row = admin.db.one(f"SELECT {columns} FROM clients WHERE name=?", (args.subject,))
+                row = admin.db.one(f"SELECT {columns} FROM users WHERE name=?", (args.subject,))
                 if row is None:
-                    raise ValueError("Unknown client")
+                    raise ValueError("Unknown user")
                 row["certificates"] = [
                     grant["identifier"]
                     for grant in admin.db.all(
-                        "SELECT identifier FROM grants WHERE client_id=? ORDER BY identifier",
+                        "SELECT identifier FROM grants WHERE user_id=? ORDER BY identifier",
                         (row["id"],),
                     )
                 ]
@@ -168,7 +168,7 @@ def dispatch(admin: Administration, args: argparse.Namespace, cli: argparse.Argu
             identifier = (
                 normalise_identifier(args.identifier) if action in ("grant", "deny") else None
             )
-            token = admin.client_change(args.subject, action, identifier)
+            token = admin.user_change(args.subject, action, identifier)
             if token:
                 # Keep the token as the sole stdout value for provisioning scripts.
                 print(token)
@@ -178,7 +178,7 @@ def dispatch(admin: Administration, args: argparse.Namespace, cli: argparse.Argu
                 display(f"Removed {args.subject}'s access to {identifier}")
             else:
                 verbs = {"disable": "Disabled", "enable": "Enabled", "delete": "Deleted"}
-                display(f"{verbs[action]} client {args.subject}")
+                display(f"{verbs[action]} user {args.subject}")
     elif action == "status":
         with publication_lock(admin.repo.lock, write=False):
             certificates = admin.db.all(

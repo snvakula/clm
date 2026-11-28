@@ -39,7 +39,7 @@ The system must support migration from existing certificate distribution service
 | Database | SQLite |
 | REST API | FastAPI |
 | Reverse proxy | Nginx |
-| Authentication | Individual bearer tokens |
+| Authentication | A user name and its bearer token |
 | Scheduler | systemd where available and the host scheduler on other Linux clients |
 | Containerisation | Not permitted |
 
@@ -61,7 +61,7 @@ The administrative CLI and API service share the same server-side database and c
 
 Certificate issuance and renewal must be performed by acme.sh, invoked and managed by the Python application.
 
-The API service must not expose administrative certificate issuance or client management operations.
+The API service must not expose administrative certificate issuance or user management operations.
 
 All administrative operations must be performed locally on the CLM server.
 
@@ -89,11 +89,11 @@ Certificate identifiers must be normalised to lowercase DNS names. International
 
 Wildcard identifiers must only be accepted in the form of a single leftmost wildcard label.
 
-The relationship between certificates and clients must be many-to-many.
+The relationship between certificates and users must be many-to-many.
 
-A certificate may be assigned to multiple clients. A client may have access to multiple certificates.
+A certificate may be assigned to multiple users. A user may have access to multiple certificates.
 
-When an administrator grants a client access to a certificate:
+When an administrator grants a user access to a certificate:
 
 1. Validate and normalise the requested certificate identifier.
 2. Check whether the certificate already exists.
@@ -102,7 +102,7 @@ When an administrator grants a client access to a certificate:
 5. Renew or repair an existing certificate if it is no longer usable.
 6. Grant access only after a valid certificate is available.
 
-Do not issue duplicate certificates for different clients.
+Do not issue duplicate certificates for different users.
 
 The certificate identifier must be unique within the repository.
 
@@ -456,10 +456,10 @@ The database must contain at least the following logical entities:
 - Last renewal attempt.
 - Last error.
 
-### Clients
+### Users
 
 - Internal identifier.
-- Unique client name.
+- Unique user name.
 - Token hash.
 - Enabled or disabled status.
 - Creation timestamp.
@@ -468,17 +468,17 @@ The database must contain at least the following logical entities:
 
 ### Certificate access
 
-- Client identifier.
+- User identifier.
 - Certificate identifier.
 - Grant timestamp.
 
-Enforce uniqueness of each client-to-certificate relationship.
+Enforce uniqueness of each user-to-certificate relationship.
 
 ### Audit events
 
 - Timestamp.
 - Operation.
-- Client or administrator identity.
+- User or administrator identity.
 - Certificate identifier.
 - Generation.
 - Result.
@@ -519,28 +519,28 @@ Key rotation must force generation of a new private key and corresponding certif
 
 Revocation must not silently delete the certificate from the repository.
 
-Deletion must be refused if active client assignments exist, unless explicitly confirmed through a documented force operation.
+Deletion must be refused if active user assignments exist, unless explicitly confirmed through a documented force operation.
 
 Import must support migration of existing certificate material into CLM after full validation.
 
 Imported certificates must have a verified renewal configuration before being marked as automatically renewable.
 
-### 10.2 Client management
+### 10.2 User management
 
 ```bash
-clm client add git
-clm client list
-clm client show git
-clm client grant git git.example.com
-clm client grant git '*.example.net'
-clm client deny git '*.example.net'
-clm client rotate-token git
-clm client disable git
-clm client enable git
-clm client delete git
+clm user add git
+clm user list
+clm user show git
+clm user grant git git.example.com
+clm user grant git '*.example.net'
+clm user deny git '*.example.net'
+clm user rotate-token git
+clm user disable git
+clm user enable git
+clm user delete git
 ```
 
-Client names must support letters, digits, hyphens and dots.
+User names must support letters, digits, hyphens and dots.
 
 Examples:
 
@@ -554,13 +554,13 @@ k8s-cp01.site1
 vpn-site2-01
 ```
 
-Client creation must generate a cryptographically secure access token.
+User creation must generate a cryptographically secure access token.
 
 Display the plaintext token only when created or rotated.
 
 Token rotation must invalidate the previous token.
 
-Disabling a client must immediately prevent further API access.
+Disabling a user must immediately prevent further API access.
 
 Granting access must reuse an existing valid certificate where possible.
 
@@ -589,15 +589,18 @@ https://clm.example.com/v1
 Authentication:
 
 ```http
-Authorization: Bearer <client-token>
+X-CLM-User: <user-name>
+Authorization: Bearer <user-token>
 ```
+
+Both fields are required for protected endpoints and must identify the same enabled user. The user name is case-sensitive. Reject missing, duplicate or mismatched credentials. The health endpoint requires no credentials.
 
 ### 11.1 Endpoints
 
 | Method | Endpoint | Purpose |
 |---|---|---|
 | GET | /v1/health | Minimal health status |
-| GET | /v1/client | Authenticated client information |
+| GET | /v1/user | Authenticated user information |
 | GET | /v1/certificates | List authorised certificates |
 | GET | /v1/certificates/{id}/manifest | Current certificate manifest |
 | GET | /v1/certificates/{id}/versions/{version}/bundle | Download a specific certificate generation |
@@ -606,9 +609,9 @@ Use a URL-safe certificate identifier.
 
 Do not place raw wildcard identifiers into filesystem paths.
 
-The certificate list must contain only certificates assigned to the authenticated client.
+The certificate list must contain only certificates assigned to the authenticated user.
 
-Every certificate download request must independently verify authentication, client status and certificate access.
+Every certificate download request must independently verify authentication, user status and certificate access.
 
 The bundle must contain the complete certificate generation, including the private key.
 
@@ -634,7 +637,7 @@ Do not include credentials or sensitive internal details in error responses.
 
 ## 12. Authentication and security
 
-Generate client tokens using a cryptographically secure random number generator with at least 256 bits of entropy.
+Generate user tokens using a cryptographically secure random number generator with at least 256 bits of entropy.
 
 Store only token hashes on the server.
 
@@ -708,7 +711,7 @@ The client must not require AWS credentials, acme.sh or access to the DNS provid
 
 ## 14. Client CLI
 
-Set the HTTPS server URL and client token in `/opt/clm-client/config/client.yaml`. The file is owned by the authorised local account and uses mode `0600`. Read the token from this file for each update.
+Set the HTTPS server URL, user name and bearer token in `/opt/clm-client/config/client.yaml`. The file is owned by the authorised local account and uses mode `0600`. Read the user name and token from this file for each update.
 
 ```bash
 /opt/clm-client/bin/clm-client update
@@ -716,7 +719,7 @@ Set the HTTPS server URL and client token in `/opt/clm-client/config/client.yaml
 /opt/clm-client/bin/clm-client version
 ```
 
-An update lists all certificates assigned to this client's token and synchronises those certificates in a single batch. A new assignment is downloaded automatically. Status reports the installed generations, full certificate and private key paths, and the last update result. It accepts `--json` for automation.
+An update lists all certificates assigned to the authenticated user and synchronises those certificates in a single batch. A new assignment is downloaded automatically. Status reports the configured user name, the installed generations, full certificate and private key paths, and the last update result. It accepts `--json` for automation.
 
 ## 15. Client certificate storage
 
@@ -853,7 +856,7 @@ Log at least:
 - Private key rotation.
 - Certificate revocation.
 - Certificate publication.
-- Client creation and deletion.
+- User creation and deletion.
 - Access grants and revocations.
 - Token rotation.
 - Authentication failures.
@@ -898,7 +901,7 @@ Do not overwrite existing credentials, configuration or certificate data during 
 
 Do not enable duplicate timers or cron jobs. Do not automatically issue production certificates during installation, upgrades or automated testing.
 
-Upgrades must preserve existing certificates, keys, clients, access assignments and configuration.
+Upgrades must preserve existing certificates, keys, users, access assignments and configuration.
 
 Provide database migration and rollback procedures.
 
@@ -979,9 +982,9 @@ Tests must cover at least:
 
 ### API and authentication
 
-- Valid token authentication.
-- Invalid token rejection.
-- Disabled client rejection.
+- Authentication by matching user name and token.
+- Rejection of a missing, duplicate or mismatched user name or an invalid token.
+- Disabled user rejection.
 - Unauthorised certificate access.
 - Token rotation.
 - Immediate access revocation.
@@ -1058,15 +1061,15 @@ On the CLM server:
 ```bash
 clm cert issue '*.example.com'
 clm cert issue git.example.com
-clm client add git
-clm client grant git git.example.com
-clm client add jira
-clm client grant jira '*.example.com'
-clm client add kb
-clm client grant kb '*.example.com'
+clm user add git
+clm user grant git git.example.com
+clm user add jira
+clm user grant jira '*.example.com'
+clm user add kb
+clm user grant kb '*.example.com'
 ```
 
-On each of the Git, Jira and KB hosts, set the CLM server URL and the assigned token in `/opt/clm-client/config/client.yaml`. Fetch all assigned certificates and inspect the resulting paths.
+On each of the Git, Jira and KB hosts, set the CLM server URL, the user name and its token in `/opt/clm-client/config/client.yaml`. Fetch all assigned certificates and inspect the resulting paths.
 
 ```bash
 /opt/clm-client/bin/clm-client update
@@ -1078,7 +1081,7 @@ The system must demonstrate that:
 - git.example.com and *.example.com are independent certificates.
 - Jira and KB receive the same wildcard certificate and private key.
 - Git cannot download certificates that have not been assigned to it.
-- Granting another client access to an existing certificate does not cause duplicate issuance.
+- Granting another user access to an existing certificate does not cause duplicate issuance.
 - Certificates delegated to different AWS accounts are issued using the correct credentials.
 - Certificate renewal generates a new private key.
 - Clients receive the renewed certificate and corresponding private key together.
@@ -1096,7 +1099,7 @@ Implement the project incrementally:
 2. SQLite database and certificate repository.
 3. Route 53 account and alias discovery and acme.sh integration.
 4. Administrative CLI.
-5. Client authentication and certificate access management.
+5. User authentication and certificate access management.
 6. Distribution API.
 7. Client CLI and atomic certificate installation.
 8. Local update hooks and rollback.

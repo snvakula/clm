@@ -28,7 +28,7 @@ CREATE TABLE certificates (
     last_attempt TEXT,
     last_error TEXT
 );
-CREATE TABLE clients (
+CREATE TABLE users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
     token_hash BLOB NOT NULL UNIQUE,
@@ -38,10 +38,10 @@ CREATE TABLE clients (
     last_download TEXT
 );
 CREATE TABLE grants (
-    client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     identifier TEXT NOT NULL REFERENCES certificates(identifier),
     granted TEXT NOT NULL,
-    PRIMARY KEY (client_id, identifier)
+    PRIMARY KEY (user_id, identifier)
 );
 CREATE TABLE audit (
     id INTEGER PRIMARY KEY,
@@ -63,14 +63,14 @@ CREATE TABLE publication (
     renewed INTEGER NOT NULL
 );
 CREATE TABLE bundle_leases (
-    client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     identifier TEXT NOT NULL REFERENCES certificates(identifier),
     version INTEGER NOT NULL,
     token_hash BLOB NOT NULL,
     expires INTEGER NOT NULL,
-    PRIMARY KEY (client_id, identifier, version)
+    PRIMARY KEY (user_id, identifier, version)
 );
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 """
 
 
@@ -109,7 +109,12 @@ class Database:
                 for statement in SCHEMA.split(";"):
                     if statement.strip():
                         connection.execute(statement)
-            elif version != 1:
+            elif version == 1:
+                connection.execute("ALTER TABLE clients RENAME TO users")
+                connection.execute("ALTER TABLE grants RENAME COLUMN client_id TO user_id")
+                connection.execute("ALTER TABLE bundle_leases RENAME COLUMN client_id TO user_id")
+                connection.execute("PRAGMA user_version=2")
+            elif version != 2:
                 raise ValueError("Unsupported database schema version")
 
     def all(self, sql: str, values: tuple = ()) -> list[dict[str, Any]]:

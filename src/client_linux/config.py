@@ -1,11 +1,19 @@
 """Helpers for validating local YAML configuration."""
 
+import re
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from .filesystem import read_regular
+
+
+def user_name(settings: dict[str, Any]) -> str | None:
+    name = settings.get("user")
+    if isinstance(name, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,127}", name):
+        return name
+    return None
 
 
 class UniqueLoader(yaml.SafeLoader):
