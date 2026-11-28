@@ -121,6 +121,7 @@ install_server_units() {
         mv -Tf -- "$system_units/$unit.new" "$system_units/$unit"
     done
     systemctl daemon-reload
+    systemctl try-restart clmd.service
     systemctl enable --now clm-renew.timer
 }
 

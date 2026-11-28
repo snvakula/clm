@@ -895,6 +895,7 @@ Installation scripts must:
 - Install or provide the Nginx configuration.
 - Validate the resulting configuration.
 - On systemd hosts, install service and timer definitions under each application’s `systemd/` directory, link them from `/etc/systemd/system/`, and enable and start the renewal and update timers.
+- Restart an already running server distribution daemon after installing its updated code and units.
 - Be safe to execute repeatedly.
 
 Do not overwrite existing credentials, configuration or certificate data during repeated installations or upgrades.

@@ -480,12 +480,11 @@ install_{role}_units "$2" "$3" "$4"
             link = system_units / name
             assert link.is_symlink() and link.readlink() == unit
     assert (override / "override.conf").read_text() == "[Timer]\nRandomizedDelaySec=0\n"
-    assert log.read_text().splitlines() == [
-        "daemon-reload",
-        f"enable --now {timer}",
-        "daemon-reload",
-        f"enable --now {timer}",
-    ]
+    expected = ["daemon-reload"]
+    if role == "server":
+        expected.append("try-restart clmd.service")
+    expected.append(f"enable --now {timer}")
+    assert log.read_text().splitlines() == expected * 2
 
 
 def test_restart_web_servers_uses_openrc_without_systemd(tmp_path):

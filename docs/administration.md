@@ -16,7 +16,7 @@ The installer links `clm` and `clmd` from `/usr/local/bin/` to the launchers in 
 
 Edit `/etc/nginx/sites-available/clm`. Set `server_name`, TLS paths and explicit IPv4 and IPv6 network allow rules before `deny all`. Apply corresponding firewall rules. Enable the site using a link in `/etc/nginx/sites-enabled/`, then run `nginx -t` and `systemctl reload nginx`. Use a trusted independent TLS certificate to bootstrap the endpoint. Debian's default Nginx site can be disabled if this host does not serve it.
 
-The installer stores the CLM units in `/opt/clm/systemd/`, links them from `/etc/systemd/system/`, and enables and starts the renewal timer. Enable the distribution socket when the host configuration is ready.
+The installer stores the CLM units in `/opt/clm/systemd/`, links them from `/etc/systemd/system/`, and enables and starts the renewal timer. It restarts `clmd.service` if the daemon is already running. Enable the distribution socket when the host configuration is ready.
 
 ```sh
 sudo systemctl enable --now clmd.socket
