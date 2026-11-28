@@ -55,7 +55,7 @@ An older server backup can leave clients ahead of the restored generation counte
 
 ## Upgrade and remove
 
-Take a consistent backup before upgrading. Stop the relevant CLM services and timers, then run the appropriate installer. Installers preserve operator settings, credentials and certificate data. The server installer also preserves the ACME account state and updates the SQLite schema when required. Start the stopped distribution socket on the server after upgrading. On a client without systemd, restore the scheduled update job after verifying the upgrade.
+Take a consistent backup before upgrading. Stop the relevant CLM services and timers, then run the appropriate installer. Installers preserve operator settings, credentials and certificate data. The server installer also preserves the ACME account state and updates the SQLite schema when required. It restarts a running distribution daemon after installation. If you stopped the distribution socket for maintenance, start it again after upgrading. On a client without systemd, restore the scheduled update job after verifying the upgrade.
 
 If a code rollback is necessary, stop the CLM services and timers. Reinstall the previous reviewed checkout to restore matching system units and engine. If the database schema changed or the two components are incompatible, restore the pre-upgrade backup as a consistent set before restarting. Never downgrade the running database manually. The current SQLite schema is version 2. The server installer migrates version 1 in place and preserves accounts, token hashes and grants. Set `user` in each client configuration and deploy the updated server and client together.
 
