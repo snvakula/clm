@@ -40,6 +40,21 @@ On other hosts, schedule `/opt/clm-client/bin/clm-client update` as root using t
 
 The installer configures logrotate when it is installed. Otherwise, rotate `/opt/clm-client/logs/clm-client.log` with your host's logging tools.
 
+## Local repair and validation
+
+Run `sudo clm-client update` to restore missing or damaged local PEM files from the assigned generation. This requires the server to be reachable and the grant to remain valid. No CA request is made. CLM checks the identity, dates, chain, key pairing and manifest before activation. It reconstructs a damaged manifest from verified local PEMs without downloading or reloading. It also restores a missing generation directory or current link. Conflicting links, downgrades and a changed previously recorded manifest at the same version fail closed. If state is lost, an installed certificate can be adopted again when its validated manifest matches the server. Otherwise restore a consistent backup.
+
+For same-version repairs CLM stages a private sibling directory, journals the original inode and uses Linux `renameat2(RENAME_EXCHANGE)` to swap complete directories. Use a local filesystem and libc that support this operation, such as Debian 13 on ext4. Failure leaves the old files available. If the current generation was damaged, rollback can select a retained valid previous generation. The recorded version still prevents downgrades. Correct failed hooks and retry `update` to reconcile an interrupted transaction. Keep the pending state and generation directories together.
+
+For Nginx on systemd hosts, install the optional checks and reload hook from the reviewed checkout.
+
+```sh
+sudo install -m 0700 examples/client/validate.d/nginx /opt/clm-client/config/validate.d/nginx
+sudo install -m 0700 examples/client/hooks.d/reload-nginx /opt/clm-client/config/hooks.d/reload-nginx
+```
+
+The client runs executable scripts in `config/validate.d` in filename order with event `validate` after switching the validated batch and before `hooks.d`. Keep validators read-only and use the same ownership and permissions as update hooks. A non-zero result restores the links and skips service hooks. The example reload hook tests the final configuration again after any snippet changes and reloads only an active Nginx. Choose one reload or restart strategy per service. On shared hosts, restrict hooks to the identifiers that the service consumes using `CLM_UPDATED_CERTIFICATES`.
+
 ## Certificate update hooks
 
 Place executable root-owned scripts in `/opt/clm-client/config/hooks.d/` and give them mode `0700`. The client runs them by file name once per changed batch, after the new certificate and key paths are active. It skips hooks when the certificate material stays the same.
@@ -62,7 +77,7 @@ sudo install -m 0700 examples/client/hooks.d/nginx-snippets \
     /opt/clm-client/config/hooks.d/nginx-snippets
 ```
 
-The hook writes `/etc/nginx/snippets/clm/example.com.conf` for either `example.com` or `*.example.com`. If both certificates are active, the wildcard certificate takes precedence. Check that the selected certificate covers the names in the Nginx server block. For example, `*.example.com` covers `www.example.com`; the apex requires its own certificate.
+The hook writes `/etc/nginx/snippets/clm/example.com.conf` for either `example.com` or `*.example.com`. If both certificates are active, the wildcard certificate takes precedence. Check that the selected certificate covers the names in the Nginx server block. For example, `*.example.com` covers `www.example.com`; the zone root requires its own certificate.
 
 The filename uses the domain's ASCII form, including Punycode where applicable. The hook checks the filesystem's filename limit. With a limit of 255 bytes, domains can be up to 250 bytes because `.conf` takes five. Longer names use `_sha256-<digest>.conf`, where the digest is the hexadecimal SHA-256 of the ASCII domain without the wildcard prefix.
 

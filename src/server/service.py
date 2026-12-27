@@ -23,7 +23,8 @@ from .acme import LENGTHS, Acme
 from .database import audit, now
 from .migration import Migration
 from .repository import Repository
-from .route53 import Route53
+from .dns import DNS, PROVIDERS
+from .tls import ServerTLS, hostname
 
 USER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,127}")
 
@@ -53,12 +54,13 @@ class Administration:
         settings = load_config(self.root / "config/clm.yaml")
         email = settings.get("account_email")
         if (
-            set(settings) != {"account_email"}
+            set(settings) - {"account_email", "server_tls"}
             or not isinstance(email, str)
             or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email)
         ):
             raise ValueError("Configure a valid ACME account email in clm.yaml")
-        engine = Acme(self.root, Route53(self.root / "config"), email)
+        hostname(self.root)
+        engine = Acme(self.root, DNS(self.root / "config"), email)
         engine.lock_descriptor = self.operation_descriptor
         if not engine.ready():
             raise ValueError("The reviewed ACME engine is missing or incomplete")
@@ -160,7 +162,11 @@ class Administration:
             key = algorithm or (row["algorithm"] if row else "ec-256")
             if key not in LENGTHS:
                 raise ValueError("Unsupported certificate key algorithm")
-            if row is None and operation != "issue":
+            if (
+                row is None
+                and operation != "issue"
+                and not (operation == "renew" and identifier == hostname(self.root))
+            ):
                 raise ValueError("Unknown certificate")
             if row and row["status"] in ("revoking", "revoked", "deleted") and operation == "renew":
                 raise ValueError("Certificate requires explicit issuance")
@@ -182,7 +188,13 @@ class Administration:
         engine = self.engine()
         progress(logger, "Looking up the public DNS challenge for %s", identifier)
         target = engine.route.discover(identifier)
-        progress(logger, "Using Route 53 account %s for %s", target.account, target.record)
+        progress(
+            logger,
+            "Using %s account %s for %s",
+            PROVIDERS[target.provider].title,
+            target.account,
+            target.record,
+        )
         migrating = (row["account"], row["alias"], row["zone"]) != (
             target.account,
             target.alias,
@@ -317,7 +329,15 @@ class Administration:
         force: bool = False,
     ) -> int:
         try:
+            local = ServerTLS(self.repo) if identifier == hostname(self.root) else None
+            if local:
+                local.recover(identifier)
             version = self._obtain(identifier, operation, algorithm=algorithm, force=force)
+            if local:
+                progress(
+                    logging.getLogger("clm"), "Checking local Nginx deployment for %s", identifier
+                )
+                local.deploy(identifier, version)
         except (OSError, ValueError) as exc:
             message = (
                 str(exc) if isinstance(exc, ValueError) else "Certificate operation I/O failed"
@@ -353,7 +373,7 @@ class Administration:
             engine = self.engine()
             engine.recover_dns()
             self._recover_migrations()
-            target = engine.route.aliases.get(row["alias"])
+            target = engine.route.target(row["alias"])
             if target is None or (target.account, target.zone) != (row["account"], row["zone"]):
                 raise ValueError("Restore the original account mapping before revocation")
             material = engine.export(target, identifier, row["algorithm"])

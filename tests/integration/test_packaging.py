@@ -240,6 +240,8 @@ def test_installer_writes_active_configuration_and_preserves_edits(tmp_path, rol
         expected = {
             config / "clm.yaml": 0o600,
             config / "route53.yaml": 0o600,
+            config / "dns.yaml": 0o600,
+            config / "cloudflare/credentials": 0o600,
             config / "aws/credentials": 0o600,
             site: 0o644,
         }
@@ -252,6 +254,7 @@ def test_installer_writes_active_configuration_and_preserves_edits(tmp_path, rol
     else:
         expected = {config / "client.yaml": 0o600}
         assert not list((config / "hooks.d").iterdir())
+        assert (config / "validate.d").stat().st_mode & 0o777 == 0o700
         hook = config / "hooks.d/restart-web-servers"
         hook.write_text("operator configuration\n")
         hook.chmod(0o700)
@@ -440,7 +443,11 @@ def test_installer_creates_cli_links_and_preserves_conflicts(tmp_path, role, tar
 @pytest.mark.parametrize(
     ("role", "timer", "units"),
     [
-        ("server", "clm-renew.timer", ["clmd.socket", "clmd.service", "clm-renew.service"]),
+        (
+            "server",
+            "clm-renew.timer",
+            ["clmd.socket", "clmd.service", "clm-renew.service", "clm-nginx-check.service"],
+        ),
         ("client", "clm-client-update.timer", ["clm-client-update.service"]),
     ],
 )

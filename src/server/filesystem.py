@@ -38,7 +38,7 @@ def read_regular(path: Path, maximum: int, *, private: bool = False) -> bytes:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > maximum:
             raise ValueError("Invalid file type or size")
-        if private and info.st_mode & 0o077:
+        if private and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
             raise ValueError("Credentials must be readable only by their owner")
         data = stream.read(maximum + 1)
     if len(data) > maximum:

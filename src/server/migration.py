@@ -1,4 +1,4 @@
-"""Recoverable acme.sh state snapshots for migration within an AWS account."""
+"""Recoverable acme.sh state snapshots for migration within a DNS account."""
 
 import json
 import os

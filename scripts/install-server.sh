@@ -9,9 +9,11 @@ keep_configuration() {
 
 install_server_configuration() {
     local sources=$1 config=$2 site=$3
-    install -d -m 0700 "$config/aws"
+    install -d -m 0700 "$config/aws" "$config/cloudflare"
     keep_configuration 0600 "$sources/examples/server/clm.yaml" "$config/clm.yaml"
     keep_configuration 0600 "$sources/packaging/route53.yaml" "$config/route53.yaml"
+    keep_configuration 0600 "$sources/packaging/dns.yaml" "$config/dns.yaml"
+    keep_configuration 0600 "$sources/examples/server/cloudflare-credentials" "$config/cloudflare/credentials"
     keep_configuration 0600 "$sources/examples/server/credentials" "$config/aws/credentials"
     keep_configuration 0644 "$sources/packaging/nginx/clm.conf" "$site"
 }
@@ -115,7 +117,7 @@ install_server_certificate_storage() {
 install_server_units() {
     local sources=$1 root=$2 system_units=$3 unit
     install -d -m 0755 "$root/systemd"
-    for unit in clmd.socket clmd.service clm-renew.timer clm-renew.service; do
+    for unit in clmd.socket clmd.service clm-nginx-check.service clm-renew.timer clm-renew.service; do
         install -m 0644 -- "$sources/packaging/systemd/$unit" "$root/systemd/$unit"
         ln -sfn -- "$root/systemd/$unit" "$system_units/$unit.new"
         mv -Tf -- "$system_units/$unit.new" "$system_units/$unit"
@@ -166,7 +168,7 @@ install_server() {
     install -d -m 3770 -o root -g clm "$root/data"
     install_server_certificate_storage "$root" clm clm
     install -d -m 2750 -o root -g clm "$root/logs"
-    install -d -m 0700 "$root/acme" "$root/acme/instances"
+    install -d -m 0700 "$root/acme" "$root/acme/instances" "$root/tls"
     install_server_configuration "$sources" "$root/config" /etc/nginx/sites-available/clm
     keep_file 0640 clm /dev/null "$root/run/publication.lock"
     keep_file 0600 root /dev/null "$root/run/operations.lock"
@@ -211,6 +213,7 @@ PY
     install -m 0700 -- "$workspace/acme/acme.sh" "$workspace/acme/recover-dns.sh" "$root/acme/"
     install -m 0600 -- "$workspace/acme/LICENSE.md" "$root/acme/"
     install -m 0600 -- "$workspace/acme/dnsapi/dns_aws.sh" "$root/acme/dnsapi/"
+    install -m 0600 -- "$sources/packaging/acme/dns_cf.sh" "$root/acme/dnsapi/"
     publish_application "$root/app" "$workspace"
     install -m 0755 -- "$workspace/bin/clm" "$workspace/bin/clmd" "$root/bin/"
     (umask 022; mkdir -p /usr/local/bin)

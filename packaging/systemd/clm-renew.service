@@ -13,4 +13,4 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
-ReadWritePaths=/opt/clm/data /opt/clm/acme/instances /opt/clm/run /opt/clm/logs
+ReadWritePaths=/opt/clm/data /opt/clm/acme/instances /opt/clm/run /opt/clm/logs /opt/clm/tls

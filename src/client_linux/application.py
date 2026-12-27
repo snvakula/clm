@@ -1,5 +1,6 @@
 """Synchronise certificates from CLM and run local update hooks."""
 
+import hashlib
 import json
 import logging
 import re
@@ -76,7 +77,14 @@ class Client:
         progress(self.logger, "Restoring the previous certificate state")
         if pending["switching"]:
             for identifier, change in pending["changes"].items():
-                if self.files.current(identifier) != change["old"]:
+                if "original" in change:
+                    self.files.exchange(
+                        identifier, change["new"], change["original"], rollback=True
+                    )
+                row = state["certificates"].get(identifier)
+                if row and change["old"] is not None and change["old"] != row["version"]:
+                    row["fallback"] = change["old"]
+                if self.files.current(identifier, missing_ok=True) != change["old"]:
                     self.files.activate(identifier, change["old"])
         attempted = pending.get("attempted_hooks", [])
         if attempted:
@@ -106,8 +114,8 @@ class Client:
                     f"Rollback requires recovery using {self.state_file} and {self.files.root}"
                 ) from None
         for identifier, row in state["certificates"].items():
-            current = self.files.current(identifier)
-            if current != row["version"]:
+            current = self.files.current(identifier, missing_ok=True)
+            if current is not None and current != row.get("fallback", row["version"]):
                 raise ValueError(f"Local repository generation differs from state for {identifier}")
             self.files.clean(identifier, {row["version"], row["previous"]})
 
@@ -117,12 +125,38 @@ class Client:
             raise ValueError("Certificate is not installed")
         live = self.files.base(identifier) / "current"
         directory = self.files.directory(identifier, row["version"])
-        manifest = parse_manifest(read_regular(directory / "manifest.json", MAX_FILE), identifier)
+        manifest = parse_manifest(
+            read_regular(directory / "manifest.json", MAX_FILE, private=True), identifier
+        )
+        if self._local(identifier, row["version"])[0] != manifest:
+            raise ValueError("Installed certificate does not match the manifest")
         return {
             **manifest,
             "certificate_path": str(live / "fullchain.pem"),
             "private_key_path": str(live / "privkey.pem"),
         }
+
+    def _local(self, identifier: str, version: int) -> tuple[dict | None, dict[str, bytes]]:
+        directory = self.files.directory(identifier, version)
+        if directory.is_symlink():
+            raise ValueError("Unsafe certificate generation")
+        try:
+            files = read_material(directory)
+            return validate(identifier, version, files, self.root / "run", self.trust), files
+        except (OSError, ValueError):
+            return None, {}
+
+    def _download(self, remote: Remote, identifier: str, incoming: dict) -> dict[str, bytes]:
+        number = incoming["version"]
+        progress(self.logger, "Downloading generation %s for %s", number, identifier)
+        archive = unpack_bundle(remote.bundle(identifier, number))
+        bundled = parse_manifest(archive["manifest.json"], identifier)
+        material = {name: archive[name] for name in PEMS}
+        progress(self.logger, "Validating the certificate and key for %s", identifier)
+        verified = validate(identifier, number, material, self.root / "run", self.trust)
+        if verified != bundled or bundled != incoming:
+            raise ValueError(f"Certificate bundle does not match its manifest for {identifier}")
+        return archive
 
     def update(self, state: dict) -> tuple[int, int]:
         self.recover(state)
@@ -137,51 +171,70 @@ class Client:
                 progress(self.logger, "Checking the current generation of %s", identifier)
                 incoming = remote.manifest(identifier)
                 number = incoming["version"]
-                material = None
-                if row:
-                    installed = row["version"]
-                    if number < installed:
-                        raise ValueError(f"Server reported an older generation for {identifier}")
+                digest = hashlib.sha256(json_bytes(incoming)).hexdigest()
+                active = self.files.current(identifier, missing_ok=True)
+                directory = self.files.directory(identifier, number)
+                if row is None and active is not None:
+                    # A lost state file must never turn an installed certificate into
+                    # an uncommitted first install that rollback would prune.
+                    existing, _ = self._local(identifier, active)
+                    if existing != incoming:
+                        raise ValueError(f"Restore the missing client state for {identifier}")
+                    row = {"version": active, "previous": None, "manifest_sha256": digest}
+                    state["certificates"][identifier] = row
+                if row is None and (directory.exists() or directory.is_symlink()):
+                    raise ValueError(f"Untracked certificate generation for {identifier}")
+                old = row["version"] if row else None
+                if old and number < old:
+                    raise ValueError(f"Server reported an older generation for {identifier}")
+                local, files = self._local(identifier, old) if old else (None, {})
+                change = {"old": active, "new": number}
+                if old == number:
                     try:
-                        local_files = read_material(self.files.directory(identifier, installed))
-                        local = validate(
+                        saved = parse_manifest(
+                            read_regular(directory / "manifest.json", MAX_FILE, private=True),
                             identifier,
-                            installed,
-                            local_files,
-                            self.root / "run",
-                            self.trust,
                         )
                     except (OSError, ValueError):
-                        local = None
-                    if local == incoming:
+                        saved = None
+                    # Pre-2.1 state has no digest. Use the existing validated material
+                    # and manifest to distinguish a repair from a changed server version.
+                    if row.get("manifest_sha256", digest) != digest or (
+                        "manifest_sha256" not in row
+                        and local
+                        and local != incoming
+                        and saved != incoming
+                    ):
+                        raise ValueError(f"Server changed an immutable generation for {identifier}")
+                    if local == incoming and saved == incoming and active == number:
+                        registrations[identifier] = {**row, "manifest_sha256": digest}
                         progress(self.logger, "%s is already at generation %s", identifier, number)
                         continue
-                    if number == installed:
-                        raise ValueError(
-                            f"Installed generation requires local recovery for {identifier}"
-                        )
-                    if local is not None and {**local, "version": number} == incoming:
-                        material = local_files
-                if material is None:
-                    progress(self.logger, "Downloading generation %s for %s", number, identifier)
-                    archive = unpack_bundle(remote.bundle(identifier, number))
-                    bundled = parse_manifest(archive["manifest.json"], identifier)
-                    material = {name: archive[name] for name in PEMS}
-                    progress(self.logger, "Validating the certificate and key for %s", identifier)
-                    verified = validate(identifier, number, material, self.root / "run", self.trust)
-                    if verified != bundled or bundled != incoming:
-                        raise ValueError(
-                            f"Certificate bundle does not match its manifest for {identifier}"
-                        )
-                    pending["updated"].append(identifier)
+                    change["original"] = directory.lstat().st_ino if directory.exists() else None
+                if local and {**local, "version": number} == incoming:
+                    archive = {**files, "manifest.json": json_bytes(incoming)}
+                    if active != old:
+                        pending["updated"].append(identifier)
                 else:
-                    archive = {**material, "manifest.json": json_bytes(incoming)}
-                old = row["version"] if row else None
-                pending["changes"][identifier] = {"old": old, "new": number}
+                    archive = self._download(remote, identifier, incoming)
+                    pending["updated"].append(identifier)
+                if (
+                    row
+                    and not local
+                    and row["previous"]
+                    and self._local(identifier, row["previous"])[0]
+                ):
+                    # Restore the last usable generation if the active copy was damaged.
+                    change["old"] = row["previous"]
+                pending["changes"][identifier] = change
                 state["pending"] = pending
                 self.save(state)
-                self.files.stage(identifier, number, archive)
-                registrations[identifier] = {"version": number, "previous": old}
+                self.files.stage(identifier, number, archive, repair="original" in change)
+                registrations[identifier] = {
+                    "version": number,
+                    "previous": row["previous"] if old == number else change["old"],
+                    "manifest_sha256": digest,
+                }
 
             if pending["changes"]:
                 pending["switching"] = True
@@ -190,8 +243,15 @@ class Client:
                     progress(
                         self.logger, "Activating generation %s for %s", change["new"], identifier
                     )
+                    if "original" in change:
+                        self.files.exchange(
+                            identifier, change["new"], change["original"], rollback=False
+                        )
                     self.files.activate(identifier, change["new"])
             if pending["updated"]:
+                for hook in hook_paths(self.root / "config/validate.d"):
+                    progress(self.logger, "Validating service configuration with %s", hook.name)
+                    run_hook(self.root, hook, "validate", pending["updated"])
                 for hook in hook_paths(self.hooks):
                     progress(self.logger, "Running certificate hook %s", hook.name)
                     pending["attempted_hooks"].append(hook.name)
@@ -210,6 +270,7 @@ class Client:
             durable = self.state()
             self.recover(durable)
             durable["last_error"] = detail
+            state.update(durable)
             self.save(durable)
             raise ValueError(detail) from None
         state.update(completed)

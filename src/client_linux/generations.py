@@ -1,5 +1,6 @@
 """Immutable certificate generations and atomic current links."""
 
+import ctypes
 import os
 import re
 import shutil
@@ -34,10 +35,14 @@ class Generations:
             path.chmod(0o700)
             sync_directory(path.parent)
 
-    def stage(self, identifier: str, version: int, files: dict[str, bytes]) -> None:
+    def stage(
+        self, identifier: str, version: int, files: dict[str, bytes], *, repair: bool = False
+    ) -> None:
         if set(files) != set(FILES):
             raise ValueError("Unexpected generation files")
         target = self.directory(identifier, version)
+        if repair:
+            target = target.with_name(".repair")
         self._mkdir(target.parent)
         temporary = Path(tempfile.mkdtemp(prefix=".stage-", dir=target.parent))
         try:
@@ -51,7 +56,40 @@ class Generations:
             if temporary.exists():
                 shutil.rmtree(temporary)
 
-    def current(self, identifier: str) -> int | None:
+    def exchange(
+        self, identifier: str, version: int, original: int | None, *, rollback: bool
+    ) -> None:
+        """Atomically exchange complete directories, even when current points at one."""
+        target = self.directory(identifier, version)
+        backup = target.with_name(".repair")
+        if original is None:
+            # A dangling current symlink must not become live during staging.
+            if rollback:
+                if target.exists():
+                    os.rename(target, backup)
+            else:
+                os.rename(backup, target)
+            sync_directory(target.parent)
+            return
+        if rollback and target.lstat().st_ino == original:
+            return
+        if (backup if rollback else target).lstat().st_ino != original:
+            raise ValueError("Repair journal conflicts with the local generation")
+        # Linux renameat2(AT_FDCWD, ..., RENAME_EXCHANGE) has no os wrapper.
+        rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+        if rename is None or rename(-100, os.fsencode(target), -100, os.fsencode(backup), 2):
+            raise ValueError("Filesystem does not support atomic certificate repair")
+        sync_directory(target.parent)
+
+    def current(self, identifier: str, *, missing_ok: bool = False) -> int | None:
+        base = self.base(identifier)
+        directory = self.root
+        if directory.is_symlink():
+            raise ValueError("Unsafe certificate directory")
+        for part in (*base.relative_to(self.root).parts, "versions"):
+            directory /= part
+            if directory.is_symlink():
+                raise ValueError("Unsafe certificate directory")
         try:
             link = os.readlink(self.base(identifier) / "current")
         except FileNotFoundError:
@@ -62,6 +100,8 @@ class Generations:
         if link != f"versions/{version:06d}" or not 0 < version < 2**63:
             raise ValueError("Invalid current generation link")
         directory = self.directory(identifier, version)
+        if missing_ok and not directory.is_symlink() and not directory.exists():
+            return None
         if directory.is_symlink() or not directory.is_dir():
             raise ValueError("Current certificate generation is missing")
         return version
@@ -82,10 +122,16 @@ class Generations:
 
     def clean(self, identifier: str, keep: set[int | None]) -> None:
         versions = self.base(identifier) / "versions"
+        if versions.is_symlink():
+            raise ValueError("Unsafe versions directory")
         if versions.is_dir():
             for path in versions.iterdir():
-                if path.name.startswith(".stage-") or (
-                    path.name.isascii() and path.name.isdecimal() and int(path.name) not in keep
+                if (
+                    path.name == ".repair"
+                    or path.name.startswith(".stage-")
+                    or (
+                        path.name.isascii() and path.name.isdecimal() and int(path.name) not in keep
+                    )
                 ):
                     shutil.rmtree(path)
             sync_directory(versions)

@@ -31,9 +31,9 @@ The system must support migration from existing certificate distribution service
 | ACME engine | acme.sh |
 | Certificate authority | Let's Encrypt |
 | ACME challenge | DNS-01 only |
-| DNS provider | AWS Route 53 only |
-| Multiple AWS accounts | Required |
-| DNS challenge delegation | CNAME |
+| DNS provider | AWS Route 53 and Cloudflare API Tokens |
+| Multiple accounts per provider | Required |
+| DNS challenge delegation | Direct in explicit zones or by CNAME |
 | Internal CA | Not required |
 | Multiple SANs | Not supported |
 | Database | SQLite |
@@ -127,8 +127,10 @@ All application-specific files must be stored under `/opt/clm`.
 ├── config/
 │   ├── clm.yaml
 │   ├── route53.yaml
-│   └── aws/
-│       └── credentials
+│   ├── dns.yaml
+│   ├── aws/credentials
+│   └── cloudflare/credentials
+├── tls/
 ├── data/
 │   ├── clm.db
 │   └── certificates/
@@ -153,7 +155,7 @@ Requirements:
 
 - Install acme.sh under `/opt/clm/acme/`.
 - Explicitly configure Let's Encrypt as the certificate authority.
-- Use the built-in `dns_aws` DNS plugin.
+- Use the reviewed `dns_aws` patch for Route 53 and the CLM `dns_cf` acme.sh hook for Cloudflare.
 - Use DNS-01 for all certificates, including non-wildcard certificates.
 - Support the built-in challenge alias mode.
 - Disable the native acme.sh cron job.
@@ -185,13 +187,13 @@ Provide an explicit administrative operation for immediate private key rotation 
 
 Use the renewal eligibility mechanism provided by acme.sh. Do not hard-code assumptions about certificate lifetime or renewal thresholds.
 
-## 7. Route 53 integration
+## 7. DNS integration
 
-AWS Route 53 is the only supported DNS provider.
+Keep legacy Route 53 aliases and allow explicit zones in `config/dns.yaml`. Assign each zone one provider account and public zone ID. Store Cloudflare API Tokens in `config/cloudflare/credentials`. Each provider must use its own credentials file and each account a distinct profile within that file. See the [administrator guide](administration.md#dns-zones-and-cloudflare) for examples.
 
-Multiple AWS accounts must be supported.
+Multiple accounts per provider must be supported.
 
-Different certificate domains may delegate ACME validation to different challenge zones managed by different AWS accounts.
+Different certificate domains may delegate ACME validation to different challenge zones managed by different accounts.
 
 Example DNS records:
 
@@ -201,7 +203,7 @@ _acme-challenge.example.net.  CNAME _acme-challenge.acme.example.com.
 _acme-challenge.example.org.     CNAME _acme-challenge.acme.example.org.
 ```
 
-For individual hostname certificates, the corresponding challenge record must exist separately:
+When delegating individual hostnames, create a separate challenge record for each one.
 
 ```dns
 _acme-challenge.git.example.com. CNAME _acme-challenge.acme.example.com.
@@ -253,22 +255,22 @@ aws_secret_access_key = ...
 
 Support AWS session tokens where applicable.
 
-Never store AWS credentials in the source code, SQLite database, certificate manifests or logs.
+Never store DNS provider credentials in the source code, SQLite database, certificate manifests or logs.
 
-### 7.2 Automatic AWS account selection
+### 7.2 Automatic DNS account selection
 
 For each certificate:
 
 1. Remove the wildcard prefix when constructing the challenge DNS name.
 2. Construct the corresponding `_acme-challenge` DNS name.
 3. Resolve its public DNS CNAME chain.
-4. Identify the configured challenge alias.
-5. Determine the AWS account and select its isolated acme.sh instance.
-6. Validate the selected challenge endpoint and hosted zone and load the appropriate AWS credentials.
-7. Invoke acme.sh within the selected instance using the selected credentials and challenge alias.
+4. Use the exact legacy alias for a delegated endpoint or the longest whole-label match against configured zones. Direct challenges require explicit zone configuration.
+5. Determine the DNS provider and account and select its isolated acme.sh instance.
+6. Validate the selected challenge endpoint and hosted zone and load the appropriate provider credentials.
+7. Invoke acme.sh within the selected instance using the selected credentials and any challenge alias.
 8. Validate and publish the resulting certificate material.
 
-Do not use the original certificate domain to determine the AWS account.
+A CNAME chain must end at a known endpoint. Never fall back to a parent of the original name after following a delegation.
 
 Do not require a separate configuration entry for every certificate domain.
 
@@ -282,9 +284,9 @@ The application must not automatically modify CNAME records in the original cert
 
 If the required delegation does not exist, return an actionable error containing the expected challenge record name.
 
-### 7.3 AWS account isolation
+### 7.3 DNS account isolation
 
-Each configured AWS account must correspond to exactly one independent acme.sh instance. The executable and supporting scripts may be shared.
+Each configured DNS account must correspond to exactly one independent acme.sh instance. The executable and supporting scripts may be shared.
 
 ```text
 /opt/clm/acme/
@@ -301,13 +303,13 @@ Each configured AWS account must correspond to exactly one independent acme.sh i
         └── logs/
 ```
 
-Each instance must have independent configuration, ACME account registration and account key, AWS credentials, certificate storage, renewal configuration, working state and logs.
+Each instance must have independent configuration, ACME account registration and account key, DNS provider credentials, certificate storage, renewal configuration, working state and logs.
 
-Every invocation must explicitly select the appropriate instance directories and credentials using documented acme.sh options. Construct a dedicated subprocess environment for each invocation; never modify the global process environment to switch accounts. Do not inherit unrelated AWS credentials or share account keys, certificate state or renewal configuration. Do not install or enable native acme.sh cron jobs. CLM controls issuance, renewal, revocation and key rotation.
+Every invocation must explicitly select the appropriate instance directories and credentials using documented acme.sh options. Construct a dedicated subprocess environment for each invocation; never modify the global process environment to switch accounts. Do not inherit unrelated DNS provider credentials or share account keys, certificate state or renewal configuration. Do not install or enable native acme.sh cron jobs. CLM controls issuance, renewal, revocation and key rotation.
 
 Verify that dns_aws selects the intended hosted zone and does not modify unrelated zones. Do not assume undocumented environment variables override zone selection.
 
-Resolve the public challenge delegation again before renewal and other issuance operations. If the alias or AWS account changes, perform a controlled migration using the correct instance and credentials. Validate and atomically publish the new generation before committing the new account association. Preserve the previous working generation and recoverable account state on failure. Reconcile interrupted migrations; do not silently continue using the previous account or automatically revoke a working certificate during migration.
+Resolve the public challenge delegation again before renewal and other issuance operations. If the alias or DNS account changes, perform a controlled migration using the correct instance and credentials. Validate and atomically publish the new generation before committing the new account association. Preserve the previous working generation and recoverable account state on failure. Reconcile interrupted migrations; do not silently continue using the previous account or automatically revoke a working certificate during migration.
 
 ### 7.4 Concurrency and DNS cleanup
 
@@ -321,7 +323,7 @@ Preserve unrelated TXT values.
 
 Never delete an entire TXT RRset containing values not created by the current operation.
 
-Verify the behaviour of the acme.sh dns_aws plugin during issuance, renewal and cleanup.
+Verify both acme.sh hooks during issuance, renewal and cleanup. For Cloudflare, journal a unique ownership comment before creation and remove only a matching record by ID.
 
 If the plugin cannot safely satisfy these requirements, stop and report the limitation before introducing an alternative implementation.
 
@@ -445,7 +447,7 @@ The database must contain at least the following logical entities:
 - Internal identifier.
 - Canonical DNS identifier.
 - Key algorithm.
-- AWS account.
+- DNS account including the provider namespace for new providers.
 - Challenge alias.
 - Current generation.
 - Certificate serial.
@@ -485,7 +487,7 @@ Enforce uniqueness of each user-to-certificate relationship.
 - Source address, where applicable.
 - Sanitised error details.
 
-Do not store raw authentication tokens, AWS credentials or private key contents in the database.
+Do not store raw authentication tokens, DNS provider credentials or private key contents in the database.
 
 Implement reconciliation between the database and filesystem repository following interrupted operations.
 
@@ -568,6 +570,8 @@ Denying access must immediately prevent further downloads of the affected certif
 
 ### 10.3 System management
 
+With `server_tls` set to an exact hostname, `clm tls` must issue or reuse its certificate locally and deploy to `/opt/clm/tls/current`. The renewal timer must also cover initial issuance and deployment repair. Validate Nginx before reloading, restore the previous deployment on failure, and keep the API independent of local recovery. No automatic user grant is permitted.
+
 ```bash
 clm status
 clm check
@@ -619,7 +623,7 @@ Use a documented archive format containing only the expected certificate files a
 
 Do not permit arbitrary filesystem access.
 
-Do not expose acme.sh account files, AWS credentials, database files or historical private keys through directory listing.
+Do not expose acme.sh account files, DNS provider credentials, database files or historical private keys through directory listing.
 
 Historical generations must not be available to clients unless required to complete an authorised in-progress update.
 
@@ -669,7 +673,7 @@ Restrict the API to required HTTP methods.
 
 Run the API service using a dedicated unprivileged system account.
 
-Separate API read access from certificate issuance permissions and AWS credential access.
+Separate API read access from certificate issuance permissions and DNS credential access.
 
 Protect all private keys, authentication credentials and sensitive configuration files using restrictive permissions.
 
@@ -679,7 +683,7 @@ Store certificates and private keys as standard PEM files without application-le
 
 Require appropriately encrypted underlying storage for the server and backups containing private keys or credentials. Document that encryption at rest does not protect against compromise of a running virtual machine, privileged operating system accounts or the CLM application.
 
-AWS credentials, ACME account keys and client credentials must use mode 0600. Use restrictive directory ownership and permissions and a process umask of 0077. Temporary private key files must be securely permissioned from creation. Remove obsolete generations and unnecessary temporary files. Never expose private key storage directly through Nginx; distribute private keys exclusively through the authenticated and authorised HTTPS API. Where non-root service access is required, use narrowly scoped ownership or group permissions through local service configuration.
+DNS provider credentials, ACME account keys and client credentials must use mode 0600. Use restrictive directory ownership and permissions and a process umask of 0077. Temporary private key files must be securely permissioned from creation. Remove obsolete generations and unnecessary temporary files. Never expose private key storage directly through Nginx; distribute private keys exclusively through the authenticated and authorised HTTPS API. Where non-root service access is required, use narrowly scoped ownership or group permissions through local service configuration.
 
 Document protection of acme.sh working files and backups.
 
@@ -698,6 +702,7 @@ All application-specific client files must be stored under `/opt/clm-client`.
 ├── systemd/
 ├── config/
 │   ├── client.yaml
+│   ├── validate.d/
 │   └── hooks.d/
 ├── certificates/
 ├── data/
@@ -707,7 +712,7 @@ All application-specific client files must be stored under `/opt/clm-client`.
 
 Client credentials must be readable only by the authorised local account.
 
-The client must not require AWS credentials, acme.sh or access to the DNS provider.
+The client must not require DNS provider credentials, acme.sh or access to the DNS provider.
 
 ## 14. Client CLI
 
@@ -754,13 +759,15 @@ Retain the current and previous generations by default.
 
 ## 16. Client update procedure
 
-List the certificates available to the client over the authenticated HTTPS API. For each assigned certificate, fetch the current manifest and compare it with the installed generation. Skip unchanged downloads. Stage the changed material, verify archive membership and checksums, and validate the identity, time validity, trust chain and certificate-to-key pairing before publication.
+List the certificates available to the client over the authenticated HTTPS API. For each assigned certificate, fetch the current manifest and compare it with the installed generation. Skip unchanged downloads. Repair missing or damaged files from authenticated bundles without reissuance. Keep rejecting server downgrades. Stage the changed material, verify archive membership and checksums, and validate the identity, time validity, trust chain and certificate-to-key pairing before publication.
 
 Protect updates with an inter-process lock and switch each certificate and key together using the generation link. Stage and validate the entire batch before activating any generation. Run local hooks after activating the changed batch. Retain the previous generations and remove temporary or obsolete files after committing the batch.
 
 A failed download, validation, activation or hook returns a non-zero exit code. Restore previous certificate links if the batch was partially activated. A server outage or a lost grant leaves the previously installed files available.
 
 ## 17. Certificate update hooks
+
+Run optional read-only scripts from `config/validate.d` before any reload hooks. A failed validator must restore the previous links and prevent reloads.
 
 The client runs executable scripts from `/opt/clm-client/config/hooks.d/` in filename order after a batch changes certificate material. Hooks are owned by the local CLM client account and protected from modification by other accounts. Each script has an execution timeout. The hook environment provides the batch's changed identifiers and event. If the update is rolled back, attempted hooks receive a rollback event after the previous certificate links are restored.
 
@@ -866,7 +873,7 @@ Log at least:
 - Rollback operations.
 - DNS validation failures.
 
-Never log private keys, bearer tokens, AWS credentials or ACME challenge secrets.
+Never log private keys, bearer tokens, DNS provider credentials or ACME challenge secrets.
 
 Provide machine-readable status output suitable for Zabbix monitoring.
 
@@ -969,13 +976,13 @@ Tests must cover at least:
 - Expired certificates.
 - Interrupted certificate publication.
 
-### DNS and AWS
+### DNS providers
 
 - CNAME resolution.
-- Multiple AWS account selection.
+- Multiple provider and account selection.
 - Unknown challenge alias rejection.
 - CNAME loop detection.
-- AWS credential isolation.
+- DNS credential isolation.
 - Correct hosted zone selection.
 - Shared challenge endpoint handling.
 - DNS cleanup following failure.
@@ -1022,13 +1029,13 @@ Tests must cover at least:
 - File permissions.
 - Service account restrictions.
 
-Use mocked AWS and ACME operations for routine automated testing.
+Use mocked DNS provider and ACME operations for routine automated testing.
 
-Routine automated tests must not contact the production Let's Encrypt API or modify production DNS records. Real issuance tests must be manually and explicitly initiated by an administrator using designated test domains and authorised AWS credentials.
+Routine automated tests must not contact the production Let's Encrypt API or modify production DNS records. Real issuance tests must be manually and explicitly initiated by an administrator using designated test domains and authorised DNS provider credentials.
 
-Never use production AWS credentials or production certificates in automated tests.
+Never use production DNS provider credentials or production certificates in automated tests.
 
-Additionally test independent instance creation, ACME account key and certificate state isolation, multiple aliases per AWS account, controlled account migration including failure recovery, correct renewal instance selection, global locking, private key permissions and prevention of unauthorised filesystem access.
+Additionally test independent instance creation, ACME account key and certificate state isolation, multiple aliases per DNS account, controlled account migration including failure recovery, correct renewal instance selection, global locking, private key permissions and prevention of unauthorised filesystem access.
 
 ## 23. Documentation
 
@@ -1083,7 +1090,7 @@ The system must demonstrate that:
 - Jira and KB receive the same wildcard certificate and private key.
 - Git cannot download certificates that have not been assigned to it.
 - Granting another user access to an existing certificate does not cause duplicate issuance.
-- Certificates delegated to different AWS accounts are issued using the correct credentials.
+- Certificates delegated to different DNS accounts are issued using the correct credentials.
 - Certificate renewal generates a new private key.
 - Clients receive the renewed certificate and corresponding private key together.
 - A changed certificate batch triggers the configured local hooks.

@@ -1,0 +1,20 @@
+accounts:
+  primary_cf:
+    provider: cloudflare
+    credentials_profile: primary
+  secondary_cf:
+    provider: cloudflare
+    credentials_profile: secondary
+  production_aws:
+    provider: route53
+    credentials_profile: production
+zones:
+  example.com:
+    account: primary_cf
+    hosted_zone_id: '11111111111111111111111111111111'
+  sub.example.com:
+    account: secondary_cf
+    hosted_zone_id: '22222222222222222222222222222222'
+  example.net:
+    account: production_aws
+    hosted_zone_id: ZXXXXXXXXXXXXX

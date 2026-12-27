@@ -65,10 +65,25 @@ class Target:
     account: str
     alias: str
     zone: str
+    provider: str = "route53"
+    zone_name: str = ""
 
     @property
     def record(self) -> str:
         return PREFIX + self.alias
+
+
+def profile(path: Path, name: str) -> dict[str, str]:
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        if path.parent.is_symlink() or path.parent.stat().st_mode & 0o022:
+            raise ValueError
+        parser.read_string(read_regular(path, 64 * 1024, private=True).decode())
+        if parser.defaults() or not parser.has_section(name):
+            raise ValueError
+        return dict(parser[name])
+    except configparser.Error:
+        raise ValueError("Invalid credentials file") from None
 
 
 class Route53:
@@ -110,6 +125,9 @@ class Route53:
                 raise ValueError("Invalid or ambiguous challenge alias configuration")
             self.aliases[alias] = Target(entry["account"], alias, entry["hosted_zone_id"])
 
+    def target(self, alias: str) -> Target | None:
+        return self.aliases.get(alias)
+
     def discover(
         self,
         identifier: str,
@@ -122,24 +140,21 @@ class Route53:
             if name in seen:
                 raise ValueError(f"CNAME loop for {first}")
             seen.add(name)
-            alias = self.aliases.get(name.removeprefix(PREFIX)) if name.startswith(PREFIX) else None
+            alias = name.removeprefix(PREFIX) if name.startswith(PREFIX) else None
             records = set(lookup(name))
-            if len(records) > 1 or (alias and records):
+            if len(records) > 1 or (alias in self.aliases and records):
                 raise ValueError(f"Ambiguous public challenge endpoint for {first}")
             if not records:
-                if alias and name != first:
-                    return alias
+                target = self.target(alias) if alias else None
+                if target and (name != first or target.zone_name):
+                    return target
                 raise ValueError(f"Configure a public CNAME at {first} to a known challenge alias")
             name = dns_name(records.pop())
         raise ValueError(f"CNAME chain exceeds the limit for {first}")
 
     def credentials(self, account: str) -> dict[str, str]:
-        parser = configparser.ConfigParser(interpolation=None)
         try:
-            parser.read_string(
-                read_regular(self.credentials_path, 64 * 1024, private=True).decode()
-            )
-            entry = parser[self.accounts[account]]
+            entry = profile(self.credentials_path, self.accounts[account])
             result = {
                 "AWS_ACCESS_KEY_ID": entry["aws_access_key_id"],
                 "AWS_SECRET_ACCESS_KEY": entry["aws_secret_access_key"],
