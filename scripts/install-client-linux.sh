@@ -15,7 +15,7 @@ install_client_storage() {
 
 install_client_configuration() {
     local sources=$1 config=$2
-    install -d -m 0700 "$config/hooks.d"
+    install -d -m 0700 "$config/hooks.d" "$config/validate.d"
     keep_configuration 0600 "$sources/examples/client/client.yaml" "$config/client.yaml"
 }
 

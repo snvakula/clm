@@ -1,2 +1,4 @@
 # Replace this address with your ACME account email.
 account_email: operator@example.com
+# Optional exact hostname for automatic local Nginx TLS deployment.
+# server_tls: clm.example.com

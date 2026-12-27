@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .certificate import PEMS, read_material
 
-from .dns_records import entry
+from .dns import PROVIDERS, provider_for
 from .route53 import Route53, Target
 
 PRODUCTION = "https://acme-v02.api.letsencrypt.org/directory"
@@ -56,7 +56,10 @@ class Acme:
         return instance
 
     def _environment(self, target: Target) -> dict[str, str]:
+        if target.provider != provider_for(target.account):
+            raise ValueError("DNS account and provider do not match")
         instance = self.instance(target.account)
+        module = PROVIDERS[target.provider].helper
         return {
             "PATH": "/usr/bin:/bin",
             "LC_ALL": "C",
@@ -64,7 +67,8 @@ class Acme:
             "TMPDIR": str(instance / "work"),
             "PYTHONDONTWRITEBYTECODE": "1",
             "CLM_PYTHON": sys.executable,
-            "CLM_DNS_MODULE": f"{__package__}.dns_records",
+            "CLM_DNS_MODULE": module.__name__,
+            "CLM_ZONE_NAME": target.zone_name,
             "CLM_HOSTED_ZONE": target.zone,
             "CLM_CHALLENGE_RECORD": target.record,
             "CLM_DNS_JOURNAL": str(instance / "dns-operation.json"),
@@ -106,15 +110,19 @@ class Acme:
         instances = self.root / "acme/instances"
         for path in sorted(instances.glob("*/dns-operation.json")):
             account = path.parent.name
-            saved = entry(path)
-            target = self.route.aliases.get(saved["record"].removeprefix("_acme-challenge."))
+            provider = PROVIDERS[provider_for(account)]
+            saved = provider.helper.entry(path)
+            target = self.route.target(saved["record"].removeprefix("_acme-challenge."))
             if target is None or target.account != account or target.zone != saved["zone"]:
-                raise ValueError("Restore the original Route 53 configuration for DNS recovery")
-            self._run(
-                ["/bin/sh", str(self.engine / "recover-dns.sh"), str(self.engine)],
-                self._environment(target),
-                "DNS cleanup",
+                raise ValueError(
+                    f"Restore the original {provider.title} configuration for DNS recovery"
+                )
+            command = (
+                ["/bin/sh", str(self.engine / "recover-dns.sh"), str(self.engine)]
+                if provider.plugin == "dns_aws"
+                else [sys.executable, "-m", provider.helper.__name__, "recover"]
             )
+            self._run(command, self._environment(target), "DNS cleanup")
 
     def _command(
         self,
@@ -165,14 +173,10 @@ class Acme:
         operation = "issue" if issue else "renew"
         options = ["--always-force-new-domain-key"]
         if issue:
-            options += [
-                "--dns",
-                "dns_aws",
-                "--challenge-alias",
-                target.alias,
-                "--keylength",
-                LENGTHS[algorithm],
-            ]
+            options += ["--dns", PROVIDERS[target.provider].plugin]
+            if target.alias != identifier.removeprefix("*."):
+                options += ["--challenge-alias", target.alias]
+            options += ["--keylength", LENGTHS[algorithm]]
         if force:
             options.append("--force")
         try:
@@ -200,10 +204,21 @@ class Acme:
         self._command("revoke", target, identifier, algorithm, [])
 
     def ready(self) -> bool:
-        plugin = self.engine / "dnsapi/dns_aws.sh"
-        return (
-            os.access(self.engine / "acme.sh", os.X_OK)
-            and (self.engine / "recover-dns.sh").is_file()
-            and plugin.is_file()
-            and b"dns_aws_clm_recover()" in plugin.read_bytes()
-        )
+        if (
+            not os.access(self.engine / "acme.sh", os.X_OK)
+            or not (self.engine / "recover-dns.sh").is_file()
+        ):
+            return False
+        providers = {"route53", *(provider_for(name) for name in self.route.accounts)}
+        for name in providers:
+            plugin = PROVIDERS[name].plugin
+            path = self.engine / "dnsapi" / f"{plugin}.sh"
+            if path.is_symlink() or not path.is_file():
+                return False
+            # A stock hook may save credentials or remove unrelated records.
+            source = path.read_bytes()
+            if b"CLM_DNS_MODULE" not in source or f"{plugin}_rm()".encode() not in source:
+                return False
+            if name == "route53" and b"dns_aws_clm_recover()" not in source:
+                return False
+        return True

@@ -1,0 +1,4 @@
+# Optional zone routing. Keep route53.yaml for existing delegated aliases.
+# See examples/server/dns.yaml for a mixed installation.
+accounts: {}
+zones: {}

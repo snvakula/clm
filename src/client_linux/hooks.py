@@ -1,6 +1,7 @@
 """Execute trusted local certificate update hooks."""
 
 import os
+import signal
 import stat
 import subprocess
 from pathlib import Path
@@ -26,7 +27,7 @@ def hook_paths(directory: Path) -> list[Path]:
 
 def run_hook(root: Path, path: Path, event: str, identifiers: list[str]) -> None:
     try:
-        subprocess.run(
+        with subprocess.Popen(
             [str(path)],
             cwd=root,
             env={
@@ -38,9 +39,18 @@ def run_hook(root: Path, path: Path, event: str, identifiers: list[str]) -> None
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=120,
-            check=True,
+            start_new_session=True,
             umask=0o077,
-        )
+        ) as process:
+            try:
+                result = process.wait(timeout=120)
+            except BaseException:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                raise
+            if result:
+                raise ValueError(f"Certificate hook {path.name} failed during {event}")
     except (OSError, subprocess.SubprocessError):
         raise ValueError(f"Certificate hook {path.name} failed during {event}") from None

@@ -30,8 +30,10 @@ def verify_zone(xml: bytes, zone: str, record: str, *, delegation: bool) -> None
     if hosted is None or hosted.findtext(tag("Id")) != f"/hostedzone/{zone}":
         raise ValueError("Route 53 returned an unexpected zone")
     name = dns_name(hosted.findtext(tag("Name"), ""))
-    if hosted.findtext(f"{tag('Config')}/{tag('PrivateZone')}") != "false" or not (
-        record == name or record.endswith("." + name)
+    if (
+        hosted.findtext(f"{tag('Config')}/{tag('PrivateZone')}") != "false"
+        or (os.environ.get("CLM_ZONE_NAME") and name != os.environ["CLM_ZONE_NAME"])
+        or not (record == name or record.endswith("." + name))
     ):
         raise ValueError("Configured hosted zone is not public or does not contain the endpoint")
 
@@ -43,13 +45,17 @@ def verify_zone(xml: bytes, zone: str, record: str, *, delegation: bool) -> None
                 f"{tag('DelegationSet')}/{tag('NameServers')}/{tag('NameServer')}",
             )
         }
-        if not nameservers or nameservers != set(public_nameservers(name)):
-            raise ValueError("Configured hosted zone is not the publicly delegated zone")
-        origin = record
-        while origin != name:
-            if public_nameservers(origin):
-                raise ValueError("Challenge endpoint is in a more specific delegated zone")
-            origin = origin.split(".", 1)[1]
+        verify_delegation(name, record, nameservers)
+
+
+def verify_delegation(name: str, record: str, nameservers: set[str]) -> None:
+    if not nameservers or nameservers != set(public_nameservers(name)):
+        raise ValueError("Configured hosted zone is not the publicly delegated zone")
+    origin = record
+    while origin != name:
+        if public_nameservers(origin):
+            raise ValueError("Challenge endpoint is in a more specific delegated zone")
+        origin = origin.split(".", 1)[1]
 
 
 def change(xml: bytes, record: str, value: str, *, remove: bool) -> bytes:

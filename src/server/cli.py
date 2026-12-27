@@ -11,12 +11,13 @@ from pathlib import Path
 
 from . import __version__
 from .identity import normalise_identifier
-from .locking import exclusive_lock, publication_lock
+from .locking import publication_lock
 from .logging import configure_logging, progress
 from .output import display
 
 from .acme import LENGTHS
 from .service import Administration
+from .tls import hostname
 
 
 def parser() -> argparse.ArgumentParser:
@@ -53,6 +54,7 @@ def parser() -> argparse.ArgumentParser:
             if action in ("grant", "deny"):
                 command.add_argument("identifier", metavar="DNS_NAME")
     groups.add_parser("status").add_argument("--json", action="store_true")
+    groups.add_parser("tls", help="Issue or restore the configured local Nginx certificate")
     groups.add_parser("check")
     groups.add_parser("version")
     return cli
@@ -61,15 +63,19 @@ def parser() -> argparse.ArgumentParser:
 def check(admin: Administration) -> None:
     root = admin.root
     logger = logging.getLogger("clm")
-    progress(logger, "Checking configuration and AWS account settings")
+    progress(logger, "Checking configuration and DNS account settings")
     engine = admin.engine()
     for account in engine.route.accounts:
         engine.route.credentials(account)
         engine.instance(account)
     for path, mask in (
         (root / "acme/instances", 0o077),
-        (root / "config/aws", 0o077),
-        (root / "config/aws/credentials", 0o077),
+        *(
+            (root / "config" / folder / filename, 0o077)
+            for folder in ("aws", "cloudflare")
+            if (root / "config" / folder).exists()
+            for filename in ("", "credentials")
+        ),
         (root / "data/clm.db", 0o007),
         (root / "data/certificates", 0o027),
     ):
@@ -83,7 +89,7 @@ def check(admin: Administration) -> None:
         ):
             raise ValueError("Database integrity check failed")
     progress(logger, "Checking the published certificate repository")
-    with exclusive_lock(admin.operations), publication_lock(admin.repo.lock, write=True):
+    with publication_lock(admin.repo.lock, write=True):
         admin.repo.reconcile()
         for row in admin.db.all("SELECT * FROM certificates WHERE status='active'"):
             identifier = row["identifier"]
@@ -106,11 +112,15 @@ def dispatch(admin: Administration, args: argparse.Namespace, cli: argparse.Argu
                     """SELECT identifier FROM certificates WHERE status='pending'
                        OR (status='active' AND account IS NOT NULL) ORDER BY identifier"""
                 )
+                local = hostname(admin.root)
+                if local and admin.repo.certificate(local) is None:
+                    rows.insert(0, {"identifier": local})
                 if not rows:
                     display("No certificates configured for renewal")
                 for row in rows:
                     try:
-                        number = admin.obtain(row["identifier"], action, force=args.force)
+                        identifier = row["identifier"]
+                        number = admin.obtain(identifier, action, force=args.force)
                         display(f"{row['identifier']} is at generation {number}")
                     except ValueError as exc:
                         print(f"{row['identifier']}: {exc}", file=sys.stderr)
@@ -179,6 +189,12 @@ def dispatch(admin: Administration, args: argparse.Namespace, cli: argparse.Argu
             else:
                 verbs = {"disable": "Disabled", "enable": "Enabled", "delete": "Deleted"}
                 display(f"{verbs[action]} user {args.subject}")
+    elif action == "tls":
+        identifier = hostname(admin.root)
+        if identifier is None:
+            raise ValueError("Configure server_tls in clm.yaml first")
+        number = admin.obtain(identifier, "issue")
+        display(f"Local Nginx certificate {identifier} generation {number}")
     elif action == "status":
         with publication_lock(admin.repo.lock, write=False):
             certificates = admin.db.all(
@@ -197,7 +213,8 @@ def dispatch(admin: Administration, args: argparse.Namespace, cli: argparse.Argu
                 args.json,
             )
     elif action == "check":
-        check(admin)
+        with admin.operation_lock():
+            check(admin)
         print("Configuration, database and certificate repository checks passed")
     return 0
 

@@ -715,3 +715,280 @@ def test_renewal_already_in_acme_is_recovered_after_interruption(server, monkeyp
     engine.skip = True
     assert admin.obtain(WILDCARD, "renew") == 2
     assert not admin._candidate("first", WILDCARD).exists()
+
+
+@pytest.fixture
+def local_tls(server, monkeypatch):
+    from server import tls
+
+    admin, engine, _ = server
+    config = admin.root / "config"
+    config.mkdir()
+    (config / "clm.yaml").write_text(f"account_email: ops@example.com\nserver_tls: {DOMAIN}\n")
+    calls = []
+    monkeypatch.setattr(tls, "systemctl", lambda *args: calls.append(args))
+    monkeypatch.setattr(Remote, "get", lambda *a: pytest.fail("Unexpected distribution request"))
+    return admin, engine, admin.root / "tls/current", calls
+
+
+def test_server_tls_bootstrap_repair_and_automatic_renewal(local_tls):
+    from server.cli import dispatch, parser
+
+    admin, engine, live, calls = local_tls
+    cli = parser()
+    renew = cli.parse_args(["cert", "renew", "--all"])
+    deploy = cli.parse_args(["tls"])
+    assert dispatch(admin, renew, cli) == 0
+    assert calls == [("start", "clm-nginx-check.service"), ("reload-or-restart", "nginx.service")]
+    key = live / "privkey.pem"
+    original = key.read_bytes()
+    assert key.stat().st_mode & 0o777 == 0o600
+    assert not admin.db.all("SELECT * FROM grants")
+    assert dispatch(admin, deploy, cli) == 0
+    assert len(calls) == 2 and len(engine.calls) == 1
+    key.unlink()
+    assert dispatch(admin, deploy, cli) == 0
+    assert key.read_bytes() == original
+    assert len(calls) == 4 and len(engine.calls) == 1
+    live.unlink()
+    assert dispatch(admin, deploy, cli) == 0
+    assert key.read_bytes() == original
+    assert dispatch(admin, renew, cli) == 0
+    assert key.read_bytes() != original
+    engine.skip = True
+    assert dispatch(admin, renew, cli) == 0
+    assert len(calls) == 8
+    assert admin.repo.files.current(DOMAIN) == 2
+    assert not (live.parent / "pending.json").exists()
+
+
+@pytest.mark.parametrize("failure", ["start", "reload-or-restart"])
+def test_local_tls_failure_restores_previous_and_retries_without_reissue(
+    local_tls, monkeypatch, failure
+):
+    from server import tls
+
+    admin, engine, live, calls = local_tls
+    admin.obtain(DOMAIN, "issue")
+    old = (live / "privkey.pem").read_bytes()
+
+    def fail_once(*args):
+        if args[0] == failure and (live / "privkey.pem").read_bytes() != old:
+            monkeypatch.setattr(tls, "systemctl", lambda *args: calls.append(args))
+            raise ValueError("Nginx mock failed")
+        calls.append(args)
+
+    monkeypatch.setattr(tls, "systemctl", fail_once)
+    with pytest.raises(ValueError, match="Nginx mock failed"):
+        admin.obtain(DOMAIN, "renew")
+    assert (live / "privkey.pem").read_bytes() == old
+    assert admin.repo.files.current(DOMAIN) == 2
+    assert admin.obtain(DOMAIN, "issue") == 2
+    assert (live / "privkey.pem").read_bytes() != old
+    assert len(engine.calls) == 2
+
+
+def test_local_tls_recovers_expired_or_missing_source(local_tls, pki):
+    admin, engine, live, _ = local_tls
+    admin.obtain(DOMAIN, "issue")
+    expired = pki[1](DOMAIN, expired=True)
+    for name, data in expired.items():
+        (live / name).write_bytes(data)
+    assert admin.obtain(DOMAIN, "issue") == 1
+    assert len(engine.calls) == 1
+    assert (live / "fullchain.pem").read_bytes() != expired["fullchain.pem"]
+    (admin.repo.files.directory(DOMAIN, 1) / "cert.pem").unlink()
+    assert admin.obtain(DOMAIN, "issue") == 2
+    assert engine.calls[-1][-1] is True
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "privkey.pem",
+        "cert.pem",
+        "fullchain.pem",
+        "chain.pem",
+        "manifest.json",
+        "current",
+        "directory",
+    ],
+)
+def test_client_same_generation_recovery(server, installed, damage):
+    import shutil
+
+    _, engine, _ = server
+    client, remote, state = installed
+    directory = client.files.directory(DOMAIN, 1)
+    original = {path.name: path.read_bytes() for path in directory.iterdir()}
+    calls = len(engine.calls)
+    if damage == "current":
+        (client.files.base(DOMAIN) / "current").unlink()
+    elif damage == "directory":
+        shutil.rmtree(directory)
+    elif damage in ("privkey.pem", "manifest.json"):
+        (directory / damage).write_bytes(b"damaged")
+    else:
+        (directory / damage).unlink()
+    hook = client.hooks / "reload"
+    hook.write_text('#!/bin/sh\ntouch "$CLM_CLIENT_ROOT/reloaded"\n')
+    hook.chmod(0o700)
+    assert client.update(state) == (1, 1)
+    assert remote.downloads == (1 if damage in ("manifest.json", "current") else 2)
+    assert (client.root / "reloaded").exists() == (damage != "manifest.json")
+    assert len(engine.calls) == calls
+    assert client.files.current(DOMAIN) == 1
+    assert {path.name: path.read_bytes() for path in directory.iterdir()} == original
+    assert client.update(state) == (1, 0)
+    assert not (directory.parent / ".repair").exists()
+
+
+def test_validation_blocks_reload_and_rolls_back_whole_batch(server, installed):
+    admin, _, _ = server
+    client, _, state = installed
+    admin.obtain(DOMAIN, "renew")
+    admin.user_change("git", "grant", WILDCARD)
+    validators = client.root / "config/validate.d"
+    validators.mkdir(mode=0o700)
+    validate = validators / "check"
+    reload = client.hooks / "reload"
+    for hook in (validate, reload):
+        hook.write_text('#!/bin/sh\necho "$CLM_HOOK_EVENT" >> "$CLM_CLIENT_ROOT/events"\n')
+        hook.chmod(0o700)
+    validate.write_text(validate.read_text() + "exit 1\n")
+    with pytest.raises(ValueError, match="check failed during validate"):
+        client.update(state)
+    assert client.files.current(DOMAIN) == 1 and client.files.current(WILDCARD) is None
+    assert (client.root / "events").read_text() == "validate\n"
+    validate.write_text(reload.read_text())
+    assert client.update(state) == (2, 2)
+    assert (client.root / "events").read_text() == "validate\nvalidate\nupdated\n"
+
+
+def test_interrupted_same_generation_repair_rolls_back_then_retries(installed, monkeypatch):
+    client, remote, state = installed
+    key = client.files.directory(DOMAIN, 1) / "privkey.pem"
+    original = key.read_bytes()
+    key.unlink()
+    exchange = client.files.exchange
+
+    def interrupt(*args, **kwargs):
+        exchange(*args, **kwargs)
+        raise RuntimeError("killed")
+
+    with monkeypatch.context() as patches:
+        patches.setattr(client.files, "exchange", interrupt)
+        with pytest.raises(RuntimeError):
+            client.update(state)
+    assert key.read_bytes() == original
+    state = client.state()
+    client.recover(state)
+    assert not key.exists()
+    assert client.update(state) == (1, 1)
+    assert key.read_bytes() == original
+    assert not (key.parent.parent / ".repair").exists()
+
+
+def test_reject_replacement_for_immutable_generation(installed, monkeypatch):
+    client, remote, state = installed
+    manifest = remote.manifest(DOMAIN)
+    monkeypatch.setattr(remote, "manifest", lambda name: {**manifest, "serial": "123"})
+    with pytest.raises(ValueError, match="immutable"):
+        client.update(state)
+    assert remote.downloads == 1
+
+
+def test_repair_rejects_mismatched_key_and_untrusted_hook(server, installed, pki):
+    from client_linux.certificate import unpack_bundle
+    from server.certificate import make_bundle
+
+    admin, _, _ = server
+    client, remote, state = installed
+    admin.obtain(DOMAIN, "renew")
+
+    def mismatch(data):
+        files = unpack_bundle(data)
+        files["privkey.pem"] = pki[1](DOMAIN)["privkey.pem"]
+        return make_bundle(files, files.pop("manifest.json"))
+
+    remote.modify = mismatch
+    with pytest.raises(ValueError, match="Private key does not match"):
+        client.update(state)
+    assert client.files.current(DOMAIN) == 1
+    remote.modify = lambda data: data
+    validator = client.root / "config/validate.d/bad"
+    validator.parent.mkdir(mode=0o700)
+    validator.write_text("#!/bin/sh\nexit 0\n")
+    validator.chmod(0o777)
+    with pytest.raises(ValueError, match="Unsafe ownership"):
+        client.update(state)
+    assert client.files.current(DOMAIN) == 1
+
+
+def test_failed_repair_retains_working_previous_and_rejects_downgrade(server, installed):
+    admin, _, _ = server
+    client, _, state = installed
+    admin.obtain(DOMAIN, "renew")
+    client.update(state)
+    (client.files.directory(DOMAIN, 2) / "privkey.pem").unlink()
+    hook = client.hooks / "reload"
+    hook.write_text('#!/bin/sh\n[ "$CLM_HOOK_EVENT" = rollback ]\n')
+    hook.chmod(0o700)
+    with pytest.raises(ValueError, match="reload failed"):
+        client.update(state)
+    assert client.files.current(DOMAIN) == 1
+    assert state["certificates"][DOMAIN]["version"] == 2
+    hook.unlink()
+    assert client.update(state) == (1, 1)
+    assert client.files.current(DOMAIN) == 2
+
+
+def test_local_tls_recovers_interrupted_reload(local_tls, monkeypatch):
+    from server import tls
+
+    admin, engine, live, _ = local_tls
+    admin.obtain(DOMAIN, "issue")
+
+    def interrupted(*args):
+        if args[0] == "reload-or-restart":
+            raise RuntimeError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tls, "systemctl", interrupted)
+        with pytest.raises(RuntimeError):
+            admin.obtain(DOMAIN, "renew")
+    assert (live.parent / "pending.json").is_file()
+    assert admin.obtain(DOMAIN, "issue") == 2
+    assert len(engine.calls) == 2
+    assert not (live.parent / "pending.json").exists()
+    assert (live / "privkey.pem").read_bytes() == engine.exports["first", DOMAIN]["privkey.pem"]
+
+
+def test_lost_client_state_never_prunes_live_certificate(server, installed):
+    admin, _, _ = server
+    client, remote, _ = installed
+    client.state_file.unlink()
+    key = client.files.directory(DOMAIN, 1) / "privkey.pem"
+    original = key.read_bytes()
+    assert client.update(client.state()) == (1, 0)
+    assert remote.downloads == 1
+    assert client.state()["certificates"][DOMAIN]["version"] == 1
+    admin.obtain(DOMAIN, "renew")
+    client.state_file.unlink()
+    with pytest.raises(ValueError, match="missing client state"):
+        client.update(client.state())
+    assert client.files.current(DOMAIN) == 1
+    assert key.read_bytes() == original
+
+
+def test_repair_does_not_follow_private_key_symlink(installed):
+    client, _, state = installed
+    key = client.files.directory(DOMAIN, 1) / "privkey.pem"
+    original = key.read_bytes()
+    other = client.root / "other"
+    other.write_bytes(b"untouched")
+    key.unlink()
+    key.symlink_to(other)
+    assert client.update(state) == (1, 1)
+    assert not key.is_symlink() and key.read_bytes() == original
+    assert other.read_bytes() == b"untouched"

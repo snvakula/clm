@@ -1,0 +1,12 @@
+[Unit]
+Description=Validate Nginx configuration for local CLM certificate deployment
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/nginx -t -q
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+InaccessiblePaths=/opt/clm/acme /opt/clm/config /opt/clm/data

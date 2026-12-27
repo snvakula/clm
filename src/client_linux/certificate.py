@@ -49,7 +49,7 @@ def checksums(material: dict[str, bytes]) -> dict[str, dict[str, str]]:
 
 
 def read_material(directory: Path) -> dict[str, bytes]:
-    return {name: read_regular(directory / name, MAX_FILE) for name in PEMS}
+    return {name: read_regular(directory / name, MAX_FILE, private=True) for name in PEMS}
 
 
 def _certs(data: bytes) -> list[x509.Certificate]:
